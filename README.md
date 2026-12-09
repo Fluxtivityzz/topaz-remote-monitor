@@ -7,7 +7,7 @@
 <p><strong>远程查看 Topaz Video 的导出进度、硬件负载和已经渲染的画面。</strong></p>
 
 <p>
-  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Fluxtivityzz/topaz-remote-monitor?label=Release&amp;color=e9a27f&amp;style=flat-square"></a>
+  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/badge/Release-v0.2.0-e9a27f?style=flat-square"></a>
   <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-367fc3?style=flat-square">
   <img alt="Private access via Tailscale" src="https://img.shields.io/badge/Remote-Tailscale-428b76?style=flat-square">
   <img alt="Optional public IPv6 video transport" src="https://img.shields.io/badge/Video-IPv6%20optional-7664bc?style=flat-square">
