@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 390" role="img" aria-labelledby="title desc">
+  <title id="title">Topaz Remote Monitor</title>
+  <desc id="desc">A copper pulse mark and a live render trace on a dark background.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#211a20"/><stop offset=".42" stop-color="#111720"/><stop offset="1" stop-color="#0b1119"/>
+    </linearGradient>
+    <linearGradient id="copper" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffe0c6"/><stop offset="1" stop-color="#ea8b64"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="0" x2="1">
+      <stop stop-color="#143c3d"/><stop offset=".53" stop-color="#398a7d"/><stop offset="1" stop-color="#62e0b3"/>
+    </linearGradient>
+    <linearGradient id="area" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#42c9a0" stop-opacity=".22"/><stop offset="1" stop-color="#42c9a0" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#e59a75" stop-opacity=".2"/><stop offset="1" stop-color="#e59a75" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M36 0H0V36" fill="none" stroke="#90a8be" stroke-opacity=".11"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1280" height="390" rx="26"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#background)" d="M0 0h1280v390H0z"/>
+    <ellipse cx="171" cy="183" rx="287" ry="239" fill="url(#glow)"/>
+    <path fill="url(#grid)" d="M730 0h550v390H730z"/>
+    <path fill="url(#area)" d="M733 332l113-38h33l49-39h37l55-51h46l51-46h34l50-57h53l46-45v334H733z"/>
+    <path fill="none" stroke="url(#trace)" stroke-width="3" d="M733 332l113-38h33l49-39h37l55-51h46l51-46h34l50-57h53l46-45"/>
+    <path fill="none" stroke="#a99eeb" stroke-opacity=".45" stroke-width="1.5" d="M733 349h60l15-13h55l25-15h53l17-14h46l25-14h58l20-15h52l18-14h54l20-18h29"/>
+    <circle cx="1202" cy="101" r="12" fill="#66dfb2" opacity=".16"/><circle cx="1202" cy="101" r="4" fill="#83f4c6"/>
+    <rect x="70" y="103" width="130" height="130" rx="31" fill="#241e23" stroke="#a97765" stroke-width="1.5"/>
+    <path fill="url(#copper)" d="M130 118h10l45 45v10l-45 45h-10l-45-45v-10z"/>
+    <path d="M104 168h15l9-17 14 34 9-17h15" fill="none" stroke="#34232a" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <g font-family="Segoe UI, system-ui, sans-serif">
+      <text x="237" y="151" fill="#ffe4d4" font-size="23" font-weight="600" letter-spacing="5">TOPAZ</text>
+      <text x="231" y="220" fill="#f1f5fc" font-size="70" font-weight="700" letter-spacing="-1.9">Remote Monitor</text>
+      <path d="M73 285h43" stroke="#e4a187" stroke-width="2"/>
+      <text x="139" y="294" fill="#bac7d6" font-size="25" letter-spacing=".5">Render progress · Hardware telemetry · Live comparison</text>
+    </g>
+  </g>
+  <rect x=".5" y=".5" width="1279" height="389" rx="25.5" fill="none" stroke="#7f7687" stroke-opacity=".65"/>
+</svg>

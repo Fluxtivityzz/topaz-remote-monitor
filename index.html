@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Topaz Monitor</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div class="identity"><span class="mark" aria-hidden="true"></span><h1>Topaz Monitor</h1></div>
+      <div class="connection" id="connection" role="status"><i aria-hidden="true"></i><span>连接中</span></div>
+    </header>
+
+    <div class="dashboard">
+      <section class="panel render-panel" aria-labelledby="render-title">
+        <div class="section-head"><h2 id="render-title">当前导出</h2><time id="updated"></time></div>
+        <div id="exports" class="stack"><p class="empty">正在读取 Topaz 日志…</p></div>
+        <div id="monitor-warnings" class="monitor-warnings" role="status" hidden></div>
+      </section>
+
+      <section class="hardware-section" aria-label="硬件状态">
+        <div id="hardware" class="hardware"><p class="panel empty">正在采样…</p></div>
+      </section>
+
+      <section class="panel history chart-panel" aria-labelledby="history-title">
+        <header class="section-head history-head">
+          <h2 id="history-title" tabindex="-1">硬件历史</h2>
+          <div class="chart-tools">
+            <div class="switcher" id="ranges" role="group" aria-label="历史时间范围">
+              <button type="button" data-range="1h" aria-pressed="true">1 小时</button>
+              <button type="button" data-range="12h" aria-pressed="false">12 小时</button>
+              <button type="button" data-range="24h" aria-pressed="false">24 小时</button>
+              <button type="button" data-range="retention" aria-pressed="false">7 天</button>
+            </div>
+            <select id="metric" aria-label="历史指标"><option value="usage">使用率</option><option value="temp">温度</option><option value="power">功耗</option><option value="engine">GPU 引擎</option><option value="vram">GPU 内存</option><option value="speed" disabled hidden>处理速度</option></select>
+          </div>
+        </header>
+        <div>
+          <section id="job-report" class="job-report" aria-labelledby="report-title" hidden>
+            <div class="report-head">
+              <div><h3 id="report-title" tabindex="-1">本次导出</h3><p id="report-period" class="detail"></p></div>
+              <div class="report-actions">
+                <button id="save-report-card" type="button" class="text-action" hidden>保存统计图</button>
+                <button id="close-report" type="button" class="text-action">返回历史</button>
+              </div>
+            </div>
+            <dl id="report-values" class="report-values"></dl>
+            <div class="report-coverage">
+              <span id="report-coverage" class="detail"></span>
+              <button id="report-power-toggle" type="button" aria-label="用电量统计说明" aria-controls="report-power-note" aria-expanded="false"><span aria-hidden="true">i</span></button>
+              <p id="report-power-note" class="detail" hidden>读数来自整机插座，包含同期的其他负载。</p>
+            </div>
+            <section id="job-timeline" class="job-timeline" aria-labelledby="timeline-title" hidden>
+              <div class="timeline-head">
+                <h4 id="timeline-title">导出时间线</h4>
+                <div class="timeline-actions">
+                  <button id="timeline-video" class="text-action" type="button" hidden>查看附近画面</button>
+                  <button id="timeline-replay" class="text-action" type="button" aria-pressed="false" hidden>回放</button>
+                  <button id="timeline-unlock" class="text-action" type="button" hidden>取消锁定</button>
+                </div>
+              </div>
+              <div class="timeline-chart">
+                <div class="timeline-labels" aria-hidden="true"><span>帧数</span><span>GPU 3D</span><span>视频编码</span><span>整机功耗</span></div>
+                <div id="timeline-plot" class="timeline-plot" role="slider" tabindex="0" aria-label="导出时间线，点按锁定，方向键切换时间" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+                  <canvas id="timeline-canvas" aria-hidden="true"></canvas><i id="timeline-cursor" aria-hidden="true" hidden></i>
+                </div>
+              </div>
+              <dl id="timeline-readout" class="timeline-readout"></dl>
+              <p class="detail timeline-note">硬件轨道显示区间峰值，包含电脑上的其他负载。</p>
+            </section>
+            <details id="render-segments" class="render-segments" hidden>
+              <summary>渲染分段摘要</summary>
+              <ol id="render-segment-list"></ol>
+            </details>
+          </section>
+          <p id="history-notice" class="detail history-notice" role="status" hidden></p>
+          <section id="power-stats" class="power-stats" aria-label="功耗统计" hidden></section>
+          <div class="plot">
+            <canvas id="chart" tabindex="0" aria-label="硬件历史图表，使用左右方向键查看采样读数"></canvas>
+            <p id="chart-empty">正在读取历史…</p>
+            <div id="chart-guide" class="chart-guide" hidden></div>
+            <div id="chart-readout" class="chart-readout" aria-live="polite" aria-atomic="true" hidden></div>
+          </div>
+          <div class="chart-footer">
+            <div id="legend" class="legend"></div>
+            <div id="chart-lock-tools" class="chart-lock-tools" hidden>
+              <span id="chart-lock-hint" class="detail">点按图表锁定时间</span>
+              <button id="chart-unlock" type="button" class="text-action" hidden></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel gpu-section gpu-panel" aria-labelledby="gpu-title">
+        <div class="section-head"><h2 id="gpu-title">实时 GPU</h2></div>
+        <div id="gpu-summary"><p class="empty">正在读取 GPU 数据…</p></div>
+        <section id="gpu-advanced" aria-labelledby="gpu-advanced-title" hidden>
+          <h3 id="gpu-advanced-title">引擎与传感器</h3>
+          <div id="gpu-details"></div>
+        </section>
+      </section>
+
+      <section class="panel recent" aria-labelledby="jobs-title">
+        <header class="section-head recent-head">
+          <h2 id="jobs-title">最近导出</h2>
+          <div class="export-filters">
+            <select id="export-model" aria-label="按模型筛选"><option value="">全部模型</option></select>
+            <select id="export-result" aria-label="按状态筛选">
+              <option value="">全部状态</option><option value="completed">已完成</option>
+              <option value="failed">失败</option><option value="cancelled">已取消</option>
+              <option value="stale">已中断</option><option value="current">进行中</option>
+            </select>
+          </div>
+        </header>
+        <div id="export-notice" class="export-notice" hidden>
+          <span role="status"></span><button type="button" class="text-action" hidden>撤销</button>
+        </div>
+        <details id="job-comparison" class="panel job-comparison" hidden>
+          <summary>对比任务</summary>
+          <form id="compare-form" class="compare-form">
+            <label>任务 A<select id="compare-first" required></select></label>
+            <label>任务 B<select id="compare-second" required></select></label>
+            <button type="submit" class="text-action" disabled>查看对比</button>
+            <label class="compare-matching"><input id="compare-matching" type="checkbox" disabled>同模型与成片设置</label>
+          </form>
+          <p id="compare-notice" class="detail compare-notice" role="status" hidden></p>
+          <div id="compare-results" class="compare-results" role="region" aria-label="任务对比结果" tabindex="-1" hidden></div>
+        </details>
+        <div class="table-panel">
+          <table>
+            <thead><tr><th scope="col">开始时间</th><th scope="col">模型</th><th scope="col">状态</th><th scope="col">进度</th><th scope="col">用时</th><th scope="col" aria-label="操作"></th></tr></thead>
+            <tbody id="jobs"><tr><td colspan="6">正在读取导出记录…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+  <dialog id="export-details" class="panel video-compare export-details" aria-labelledby="export-details-title">
+    <header class="section-head"><h2 id="export-details-title">导出详情</h2><form method="dialog"><button class="text-action" autofocus>关闭</button></form></header>
+    <div id="export-specs" class="export-specs"></div>
+    <dl id="export-diagnostic" class="report-values"></dl>
+    <section id="export-check" class="export-check" aria-labelledby="export-check-title" hidden>
+      <div class="section-head"><h3 id="export-check-title">成片验收</h3><button id="save-export-check" class="text-action" type="button">保存报告</button></div>
+      <dl id="export-check-values" class="report-values"></dl>
+    </section>
+  </dialog>
+  <div id="export-actions" class="panel export-actions" popover="auto"><button type="button" class="text-action"></button></div>
+  <dialog id="video-compare" class="panel video-compare" aria-labelledby="video-compare-title">
+    <header class="section-head"><h2 id="video-compare-title">原画对比</h2><form method="dialog"><button class="text-action" autofocus>关闭</button></form></header>
+    <div class="video-compare-options">
+      <div class="switcher" role="group" aria-label="对比方式">
+        <button type="button" data-video-mode="hold" aria-pressed="true">按住看原片</button>
+        <button type="button" data-video-mode="wipe" aria-pressed="false">拖动分割线</button>
+      </div>
+      <div class="switcher" role="group" aria-label="预览画质">
+        <button id="video-original" type="button" aria-pressed="true">原画</button>
+        <button id="video-smooth" type="button" aria-pressed="false" aria-disabled="true" title="实验模式，按需编码两路画面">流畅</button>
+      </div>
+      <div class="video-zoom-control" role="group" aria-label="画面缩放">
+        <button id="video-fit" type="button" aria-pressed="true" disabled>适应窗口</button>
+        <input id="video-zoom-range" type="range" min="0" max="1000" value="0" aria-label="画面缩放比例" disabled>
+        <button id="video-zoom" type="button" aria-pressed="false" title="100% 像素" disabled>100%</button>
+      </div>
+      <div class="switcher video-inspect-control" role="group" aria-label="暂停对比工具">
+        <button id="video-inspect" type="button" aria-pressed="false" disabled>放大镜</button>
+        <button id="video-blink" type="button" aria-pressed="false" disabled>A/B 交替</button>
+        <button id="video-difference" type="button" aria-pressed="false" disabled>差异热图</button>
+      </div>
+    </div>
+    <div class="video-view">
+     <div class="video-viewport">
+      <div id="video-stage" class="video-stage" tabindex="0" role="button" aria-label="按住看原片">
+        <video id="video-output" muted playsinline preload="metadata" disablepictureinpicture aria-hidden="true"></video>
+        <video id="video-source" muted playsinline preload="metadata" disablepictureinpicture aria-hidden="true"></video>
+        <span id="video-left" class="video-tag">增强</span>
+        <span class="video-tag video-right" hidden>增强</span>
+        <i class="video-divider" aria-hidden="true" hidden></i>
+      </div>
+     </div>
+     <button id="video-hold-view" type="button" class="text-action video-hold-view" hidden>按住看原片</button>
+     <button id="video-recover-divider" class="text-action video-recover-divider" type="button" hidden>拉回分割线</button>
+     <div id="video-map" class="video-map" role="group" aria-label="取景导航" hidden>
+       <canvas width="160" height="90" aria-hidden="true"></canvas>
+       <button type="button" aria-label="拖动或用方向键移动视野"></button>
+     </div>
+     <div id="video-lens" class="video-lens" role="group" aria-label="用触摸或方向键移动放大位置" tabindex="0" hidden>
+       <span id="video-lens-target" aria-hidden="true"></span>
+       <div class="video-lens-samples">
+         <figure><canvas width="180" height="108" aria-label="原片放大区域"></canvas><figcaption>原片</figcaption></figure>
+         <figure><canvas width="180" height="108" aria-label="增强放大区域"></canvas><figcaption>增强</figcaption></figure>
+       </div>
+     </div>
+    </div>
+    <div id="video-difference-info" class="video-difference-info" hidden>
+      <div id="video-difference-scale" class="video-difference-scale" aria-hidden="true" hidden><span>相近</span><i></i><span>差异大</span></div>
+      <p id="video-difference-note" class="detail" role="status"></p>
+    </div>
+    <div class="video-controls">
+      <audio id="video-source-audio" preload="none" aria-hidden="true"></audio>
+      <div class="video-rail">
+        <input id="video-seek" type="range" min="0" max="0" value="0" step="any" aria-label="导出时间轴" disabled>
+        <div id="video-bookmark-marks" aria-hidden="true"></div>
+      </div>
+      <div class="video-transport">
+        <time id="video-time" aria-label="当前时间码">00:00:00:00</time>
+        <div class="video-transport-steps" role="group" aria-label="播放控制">
+          <button id="video-back" type="button" aria-label="上一帧" title="上一帧［逗号键］" disabled>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M19 4v16M15 5a1 1 0 0 0-1.6-.8L4.1 11.2a1 1 0 0 0 0 1.6l9.3 7A1 1 0 0 0 15 19z"/></svg>
+          </button>
+          <button id="video-play" class="video-play" type="button" aria-label="播放" title="播放或暂停［空格键］" disabled>
+            <svg class="video-icon-play" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 4.5a1 1 0 0 1 1.5-.9l11.5 7.5a1 1 0 0 1 0 1.8L8.5 20.4a1 1 0 0 1-1.5-.9z"/></svg>
+            <svg class="video-icon-pause" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>
+          </button>
+          <button id="video-next" type="button" aria-label="下一帧" title="下一帧［句号键］" disabled>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 4v16M9 5a1 1 0 0 1 1.6-.8l9.3 7a1 1 0 0 1 0 1.6l-9.3 7A1 1 0 0 1 9 19z"/></svg>
+          </button>
+        </div>
+        <button id="video-audio" type="button" aria-label="播放原片声音" aria-pressed="false" title="原片声音" disabled>
+          <svg class="video-icon-muted" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 4 7 9H3v6h4l6 5zM17 10l4 4M21 10l-4 4"/></svg>
+          <svg class="video-icon-audio" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 4 7 9H3v6h4l6 5zM17 9a4 4 0 0 1 0 6M19.5 6a8 8 0 0 1 0 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="video-footnote">
+      <p id="video-status" class="detail" role="status"></p>
+      <span id="video-network" class="detail" aria-label="视频网络和缓冲"></span>
+      <span id="video-audio-note" class="detail" hidden></span>
+    </div>
+    <div id="video-resume-row" class="video-resume-row" hidden>
+      <button id="video-resume" class="text-action" type="button" disabled>从上次位置继续</button>
+      <button id="video-forget" type="button">清除续看</button>
+    </div>
+    <div class="video-rail-tools">
+      <div class="video-rail-legend" aria-label="时间轴分层"><span>处理帧</span><span>可播放</span><span>已缓冲</span></div>
+      <div class="video-secondary-actions">
+        <button id="video-share" type="button" class="text-action" disabled>复制定位链接</button>
+        <button id="video-bookmark" type="button" class="text-action" title="添加书签［M］" aria-expanded="false" aria-controls="video-bookmarks" disabled>书签</button>
+      </div>
+    </div>
+    <p id="video-share-note" class="detail" role="status" hidden></p>
+    <input id="video-share-url" type="url" readonly aria-label="私有对比链接" hidden>
+    <section id="video-bookmarks" class="video-bookmarks" aria-label="本机书签" hidden>
+      <label class="bookmark-sharing"><input id="video-bookmark-shared" type="checkbox"> 使用私有站点书签</label>
+      <form id="video-bookmark-form">
+        <label for="video-bookmark-note">本机书签</label><input id="video-bookmark-note" maxlength="80" autocomplete="off" placeholder="添加备注（可选）">
+        <button class="text-action" type="submit">保存此处</button>
+      </form>
+      <ul id="video-bookmark-list"></ul>
+      <p id="video-bookmark-notice" class="detail" role="status"></p>
+    </section>
+  </dialog>
+</body>
+</html>

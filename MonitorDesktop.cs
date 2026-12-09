@@ -1,0 +1,972 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+internal sealed class MonitorDesktop : Window
+{
+    private static readonly Brush Ink = DesktopAppearance.Text;
+    private static readonly Brush Muted = DesktopAppearance.Secondary;
+    private static readonly Brush Accent = DesktopAppearance.Brand;
+    private static readonly string[] PageNames = { "概览", "采集与历史", "功耗来源", "私有访问", "诊断" };
+    private static readonly string[] PageIcons = { "\uE80F", "\uE713", "\uE945", "\uE71B", "\uE946" };
+    private static readonly string[] CpuValues = { "auto", "hwinfo", "libre", "off" };
+    private static readonly string[] PowerValues = { "auto", "xiaomi", "ha", "off" };
+
+    private readonly TextBlock title = Text("概览", 33, Ink, true);
+    private readonly MonitorStatusBadge headline = new MonitorStatusBadge();
+    private readonly TextBlock message = Text("", 12, Muted);
+    private readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(8) };
+    private readonly Button[] navigation = new Button[PageNames.Length];
+    private readonly ScrollViewer[] pages = new ScrollViewer[PageNames.Length];
+    private readonly NavigationMotion motion;
+    private readonly NumberField port = new NumberField(1, 65535);
+    private readonly NumberField sample = new NumberField(5, 60);
+    private readonly NumberField days = new NumberField(1, 30);
+    private readonly SettingField logPath = new SettingField("使用 Topaz 默认日志目录");
+    private readonly SettingField dataPath = new SettingField("使用项目的 data 目录");
+    private readonly ComboBox cpu = SelectBox("自动选择", "HWiNFO", "Libre Hardware Monitor", "关闭采集");
+    private readonly SettingField sensor = new SettingField("自动选择传感器");
+    private readonly SettingSwitch nvidia = new SettingSwitch("采集 NVIDIA GPU 数据");
+    private readonly ComboBox power = SelectBox("自动选择", "米家智能插座 3", "Home Assistant", "关闭采集");
+    private readonly TextBlock xiaomiStatus = Text("扫码后自动识别插座并保存凭据。", 13, Muted);
+    private readonly SettingField haUrl = new SettingField("http://homeassistant.local:8123");
+    private readonly SettingField haEntity = new SettingField("sensor.computer_power");
+    private readonly SettingField haToken = new SettingField("输入访问令牌", true);
+    private readonly TextBlock localAddress = Text("正在检查…", 14, Muted);
+    private readonly TextBlock remoteMessage = Text("正在检查 Tailscale…", 14, Muted);
+    private readonly TextBlock remoteAddress = Text("—", 13, Muted);
+    private readonly TextBlock diagnostics = Text("正在读取诊断信息…", 14, Muted);
+    private readonly TextBlock temperatureDiagnostics = Text("—", 13, Muted);
+    private readonly TextBlock networkDiagnostics = Text("—", 13, Muted);
+    private readonly TextBlock reloadDescription = Text("重启监控以应用已保存的采集和功耗设置。", 13, Muted);
+    private readonly TextBlock graphics = Text("", 14, Muted);
+    private readonly SettingSwitch hardwareAcceleration = new SettingSwitch("硬件加速", true);
+    private readonly SettingSwitch monitoring = new SettingSwitch("后台监控", true);
+    private readonly Button restart = ActionButton("重启监控");
+    private readonly Button open = ActionButton("打开网页");
+    private readonly Button saveSettings = ActionButton("保存设置", true);
+    private readonly Button saveAndApply = ActionButton("保存并重启");
+    private readonly SettingSwitch autostart = new SettingSwitch("登录后自动启动", true);
+    private readonly SettingSwitch exportNotices = new SettingSwitch("导出通知", true);
+    private readonly Button enableRemote = ActionButton("配置私有访问", true);
+    private readonly Button disableRemote = ActionButton("关闭此转发");
+    private readonly Button openRemote = ActionButton("打开私有网页");
+
+    private MonitorStatus status;
+    private CollectorHealth health;
+    private RemoteStatus remote;
+    private readonly bool forceSoftware;
+    private readonly DesktopNotifications notifications;
+    private bool working, checking, checkingRemote, remoteRefreshRequested, closed, allowExit;
+    private bool startupMigration = true, statusReadFailed;
+    private bool refreshAfterAction;
+    private bool freshStatusRequired;
+    private int statusRevision;
+    private int page = -1;
+    private int remotePort;
+    private int configuredPort;
+    private DateTime remoteRead = DateTime.MinValue;
+    private DateTime taskRead = DateTime.MinValue;
+    private DateTime fallbackRead = DateTime.MinValue;
+    private string savedRevision;
+    private string collectionSnapshot, powerSnapshot;
+
+    internal MonitorDesktop(bool forceSoftware, DesktopNotifications notifications)
+    {
+        this.forceSoftware = forceSoftware;
+        this.notifications = notifications;
+        Title = "Topaz Monitor";
+        Icon = DesktopShell.LoadWindowIcon();
+        Background = DesktopAppearance.Canvas;
+        Foreground = Ink;
+        FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+        FontSize = 14;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        MinWidth = 850;
+        MinHeight = 620;
+        Width = 1060;
+        Height = 745;
+
+        var split = new Grid { Background = DesktopAppearance.Shell };
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(218) });
+        split.ColumnDefinitions.Add(new ColumnDefinition());
+        Content = split;
+        var rail = BuildRail();
+        split.Children.Add(rail);
+        motion = new NavigationMotion(rail, title);
+        rail.Loaded += delegate { AlignRail(); };
+        rail.SizeChanged += delegate { Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(AlignRail)); };
+
+        var main = new Grid { Background = DesktopAppearance.Canvas };
+        main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(84) });
+        main.RowDefinitions.Add(new RowDefinition());
+        main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) });
+        Place(split, main, 1, 0);
+        var header = new DockPanel { Margin = new Thickness(28, 5, 32, 0) };
+        title.VerticalAlignment = VerticalAlignment.Center;
+        saveSettings.VerticalAlignment = VerticalAlignment.Center;
+        saveAndApply.VerticalAlignment = VerticalAlignment.Center;
+        headline.Margin = new Thickness(14, 0, 0, 0);
+        saveSettings.Margin = new Thickness(14, 0, 0, 0);
+        saveAndApply.Margin = new Thickness(8, 0, 0, 0);
+        saveSettings.Click += async delegate { await SaveEdits(false); };
+        saveAndApply.Click += async delegate { await SaveEdits(true); };
+        DockPanel.SetDock(headline, Dock.Right);
+        header.Children.Add(headline);
+        DockPanel.SetDock(saveAndApply, Dock.Right);
+        header.Children.Add(saveAndApply);
+        DockPanel.SetDock(saveSettings, Dock.Right);
+        header.Children.Add(saveSettings);
+        header.Children.Add(title);
+        main.Children.Add(header);
+
+        var preferences = DesktopServices.ReadSettings();
+        configuredPort = preferences.Port;
+        savedRevision = preferences.CollectorRevision;
+        port.Value = preferences.Port;
+        sample.Value = preferences.SampleSeconds;
+        days.Value = preferences.RetentionDays;
+        nvidia.IsChecked = preferences.NvidiaEnabled;
+        ApplyHardwareAcceleration(preferences.HardwareAcceleration);
+        cpu.SelectedIndex = Math.Max(0, Array.IndexOf(CpuValues, preferences.CpuSource));
+        power.SelectedIndex = Math.Max(0, Array.IndexOf(PowerValues, preferences.PowerSource));
+        logPath.Text = preferences.LogDirectory ?? "";
+        dataPath.Text = preferences.DataDirectory ?? "";
+        sensor.Text = preferences.CpuSensor ?? "";
+        haUrl.Text = preferences.HomeAssistantUrl ?? "";
+        haEntity.Text = preferences.HomeAssistantEntity ?? "";
+        collectionSnapshot = CollectionFingerprint();
+        powerSnapshot = PowerFingerprint();
+        foreach (var field in new[] { port.TextEditor, sample.TextEditor, days.TextEditor, logPath.TextEditor,
+            dataPath.TextEditor, sensor.TextEditor, haUrl.TextEditor, haEntity.TextEditor })
+            field.TextChanged += delegate { UpdateSaveControls(); };
+        cpu.SelectionChanged += delegate { UpdateSaveControls(); };
+        power.SelectionChanged += delegate { UpdateSaveControls(); };
+        nvidia.Checked += delegate { UpdateSaveControls(); };
+        nvidia.Unchecked += delegate { UpdateSaveControls(); };
+
+        var viewport = new Grid { Margin = new Thickness(28, 0, 18, 0), ClipToBounds = true };
+        Place(main, viewport, 0, 1);
+        var content = new[] { BuildOverview(), BuildCollection(), BuildPower(), BuildRemote(), BuildDiagnostics() };
+        for (int index = 0; index < content.Length; index++)
+        {
+            pages[index] = new ScrollViewer
+            {
+                Content = content[index], Visibility = Visibility.Hidden, IsHitTestVisible = false,
+                RenderTransform = new TranslateTransform(), Background = DesktopAppearance.Canvas,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                PanningMode = PanningMode.VerticalOnly
+            };
+            viewport.Children.Add(pages[index]);
+        }
+        message.Margin = new Thickness(28, 0, 24, 0);
+        message.VerticalAlignment = VerticalAlignment.Center;
+        message.TextTrimming = TextTrimming.CharacterEllipsis;
+        Place(main, message, 0, 2);
+
+        SelectPage(0);
+        UpdateStatusControls();
+        timer.Tick += async delegate { await RefreshStatus(); };
+        SourceInitialized += delegate { InitializeRendering(); };
+        IsVisibleChanged += async delegate { await UpdateStatusTimer(); };
+        StateChanged += async delegate { await UpdateStatusTimer(); };
+        SystemParameters.StaticPropertyChanged += MotionPreferenceChanged;
+        Closed += delegate
+        {
+            closed = true;
+            timer.Stop();
+            RenderCapability.TierChanged -= UpdateRendering;
+            SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+            motion.Settle();
+        };
+    }
+
+    internal void AllowExit()
+    {
+        allowExit = true;
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (allowExit || e.Cancel) return;
+        e.Cancel = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(Hide));
+    }
+
+    private async Task UpdateStatusTimer()
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized)
+        {
+            timer.Stop();
+            motion.Settle();
+            AlignRail();
+            return;
+        }
+        timer.Start();
+        await RefreshStatus();
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    private void InitializeRendering()
+    {
+        if (!SystemParameters.HighContrast)
+        {
+            IntPtr handle = new WindowInteropHelper(this).Handle;
+            int enabled = 1;
+            if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
+                DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
+        }
+        RenderCapability.TierChanged += UpdateRendering;
+        UpdateRendering(this, EventArgs.Empty);
+    }
+
+    private void UpdateRendering(object sender, EventArgs e)
+    {
+        int tier = RenderCapability.Tier >> 16;
+        graphics.Text = forceSoftware ? "软件渲染 · 本次由启动参数指定"
+            : RenderOptions.ProcessRenderMode == RenderMode.SoftwareOnly ? "软件渲染 · 硬件加速已关闭"
+            : tier == 0 ? "软件渲染 · 当前环境无法启用 GPU 加速"
+            : "GPU 硬件加速可用 · Tier " + tier;
+        if (tier == 0)
+        {
+            motion.Settle();
+            AlignRail();
+        }
+    }
+
+    private void ApplyHardwareAcceleration(bool enabled)
+    {
+        var mode = enabled && !forceSoftware ? RenderMode.Default : RenderMode.SoftwareOnly;
+        if (mode == RenderMode.SoftwareOnly)
+        {
+            motion.Settle();
+            AlignRail();
+        }
+        RenderOptions.ProcessRenderMode = mode;
+        var source = PresentationSource.FromVisual(this) as HwndSource;
+        if (source != null && source.CompositionTarget != null)
+            source.CompositionTarget.RenderMode = mode;
+        hardwareAcceleration.IsChecked = mode == RenderMode.Default;
+        UpdateRendering(this, EventArgs.Empty);
+    }
+
+    private Grid BuildRail()
+    {
+        var rail = new Grid { Margin = new Thickness(10, 12, 10, 9) };
+        for (int row = 0; row < 4; row++) rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(NavigationMotion.RailRowHeight) });
+        rail.RowDefinitions.Add(new RowDefinition());
+        rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(NavigationMotion.RailRowHeight) });
+        var iconFont = new FontFamily("Segoe MDL2 Assets");
+        for (int index = 0; index < PageNames.Length; index++)
+        {
+            int destination = index;
+            var label = new StackPanel { Orientation = Orientation.Horizontal };
+            var icon = new TextBlock { Text = PageIcons[index], FontSize = 16, FontFamily = iconFont, Width = 31,
+                VerticalAlignment = VerticalAlignment.Center };
+            label.Children.Add(icon);
+            label.Children.Add(new TextBlock { Text = PageNames[index], VerticalAlignment = VerticalAlignment.Center });
+            var button = DesktopAppearance.Style(new Button { Content = label, Margin = new Thickness(0, 0, 0, NavigationMotion.RailItemGap) }, "RailButton");
+            AutomationProperties.SetName(button, PageNames[index]);
+            button.Click += delegate { SelectPage(destination); };
+            Place(rail, button, 0, index == PageNames.Length - 1 ? 5 : index);
+            navigation[index] = button;
+        }
+        return rail;
+    }
+
+    private void AlignRail()
+    {
+        if (page >= 0 && !closed) motion.MoveRail(navigation[page], false, false);
+    }
+
+    private void MotionPreferenceChanged(object sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != "ClientAreaAnimation" || SystemParameters.ClientAreaAnimation) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(delegate { MotionPreferenceChanged(sender, e); }));
+            return;
+        }
+        motion.Settle();
+        AlignRail();
+    }
+
+    private void SelectPage(int index)
+    {
+        if (index == page) return;
+        bool switching = page >= 0;
+        if (switching)
+        {
+            if (pages[page].IsKeyboardFocusWithin) navigation[index].Focus();
+            navigation[page].Tag = null;
+        }
+        int direction = index > page ? 1 : -1;
+        page = index;
+        title.Text = PageNames[index];
+        UpdateSaveControls();
+        navigation[index].Tag = "Selected";
+        bool animate = switching && IsVisible && WindowState != WindowState.Minimized && SystemParameters.ClientAreaAnimation;
+        bool enhanced = RenderOptions.ProcessRenderMode != RenderMode.SoftwareOnly && RenderCapability.Tier >= (1 << 16);
+        motion.SwitchPage(pages[index], direction, animate && enhanced);
+        motion.MoveRail(navigation[index], animate, enhanced);
+        if (index == 3) RefreshRemote();
+    }
+
+    private StackPanel BuildOverview()
+    {
+        var result = Page();
+        monitoring.Requested += async delegate
+        {
+            if (monitoring.IsChecked == true)
+                await ChangeMonitor("正在关闭…", "监控已关闭。", "StopMonitor");
+            else
+                await ChangeMonitor("正在启动…", "已请求启动监控。", "StartMonitor");
+        };
+        Add(result, Card("后台监控", "采集导出进度和硬件读数。关闭窗口后继续运行。", monitoring));
+        open.Click += delegate { if (status != null && status.ActivePort > 0) OpenTarget(LocalUrl(status.ActivePort)); };
+        Add(result, Card("本机网页", localAddress, open));
+        restart.Click += async delegate {
+            if (!ConfirmRestart()) return;
+            await RunAction("正在重启监控…", "监控已重启，已确认新采样。", delegate {
+                DesktopServices.RestartAndWait(DesktopServices.ReadSettings());
+            });
+        };
+        Add(result, Card("重新加载配置", reloadDescription, restart));
+        Add(result, Section("启动"));
+        autostart.Requested += async delegate {
+            if (status == null) return;
+            bool enabled = !status.AutoStart;
+            await RunAction("正在更新登录任务…", enabled ? "已启用登录自启。" : "已关闭登录自启。", delegate {
+                DesktopServices.Control("InstallStartup", enabled ? "" : "-Manual");
+            });
+        };
+        Add(result, Card("登录后自动启动", "登录当前 Windows 账户后开始采集，桌面应用留在系统托盘。", autostart));
+        Add(result, Section("通知"));
+        exportNotices.IsChecked = notifications.Enabled;
+        exportNotices.Requested += delegate
+        {
+            try
+            {
+                notifications.SetEnabled(!notifications.Enabled);
+                exportNotices.IsChecked = notifications.Enabled;
+                message.Foreground = Muted;
+                message.Text = notifications.Enabled ? "已开启导出通知。" : "已关闭导出通知。";
+            }
+            catch (IOException) { message.Text = "无法保存通知设置。请检查项目目录的写入权限。"; }
+            catch (UnauthorizedAccessException) { message.Text = "无法保存通知设置。请检查项目目录的写入权限。"; }
+        };
+        Add(result, Card("导出通知", "桌面应用在托盘时，通知导出完成、失败或长时间无进展。", exportNotices));
+        return result;
+    }
+
+    private StackPanel BuildCollection()
+    {
+        var result = Page();
+        Add(result, Card("本机网页端口", "网页只监听本机地址。更改端口后需在私有访问中核对转发。", port));
+        Add(result, Card("Topaz 日志目录", "留空时使用 Topaz Video 的 Windows 默认日志目录。", DirectoryPicker(logPath, "Topaz 日志目录")));
+        Add(result, Card("数据库与凭据目录", "留空时使用项目下的 data。切换目录后会使用新目录中的历史和凭据。", DirectoryPicker(dataPath, "数据库与凭据目录")));
+        Add(result, Section("采样与保留"));
+        Add(result, Card("硬件采样间隔", "单位为秒。日志进度另行持续读取。", sample));
+        Add(result, Card("历史保留天数", "缩短保留期后，重启监控会清理超期记录。", days));
+        Add(result, Section("硬件传感器"));
+        Add(result, Card("CPU 温度来源", "HWiNFO 需要在传感器设置中启用小工具上报。", cpu));
+        Add(result, Card("CPU 传感器名称", "留空自动选择，也可填与传感器界面一致的名称。", sensor));
+        Add(result, Card("GPU 采集", "读取温度、利用率、显存和可用的 GPU 引擎数据。", nvidia));
+        return result;
+    }
+
+    private string CollectionFingerprint()
+    {
+        return String.Join("\u001f", port.TextEditor.Text, sample.TextEditor.Text, days.TextEditor.Text, logPath.Text,
+            dataPath.Text, cpu.SelectedIndex.ToString(), sensor.Text, nvidia.IsChecked.ToString());
+    }
+
+    private string PowerFingerprint()
+    {
+        return String.Join("\u001f", power.SelectedIndex.ToString(), haUrl.Text, haEntity.Text);
+    }
+
+    private void UpdateSaveControls()
+    {
+        bool settingsPage = page == 1 || page == 2;
+        bool changed = page == 1 ? collectionSnapshot != CollectionFingerprint() : page == 2 && powerSnapshot != PowerFingerprint();
+        saveSettings.Visibility = saveAndApply.Visibility = settingsPage ? Visibility.Visible : Visibility.Collapsed;
+        saveSettings.IsEnabled = saveAndApply.IsEnabled = changed && !working;
+    }
+
+    private bool ConfirmRestart()
+    {
+        return health == null || health.ActiveJobs == 0 ||
+            MessageBox.Show(this, "当前有导出任务。重启采集时，预览连接和硬件采样会短暂中断。继续？",
+                Title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+    }
+
+    private async Task SaveEdits(bool apply)
+    {
+        try
+        {
+            if (working) return;
+            var config = DesktopServices.ReadSettings();
+            int editedPage = page;
+            if (editedPage == 1)
+            {
+                if (days.Value < config.RetentionDays && MessageBox.Show(this, "缩短历史保留期会在下次启动时清理超期记录。继续保存？",
+                    Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+                config.Port = port.Value;
+                config.SampleSeconds = sample.Value;
+                config.RetentionDays = days.Value;
+                config.LogDirectory = FullPath(logPath.Text);
+                config.DataDirectory = FullPath(dataPath.Text);
+                config.CpuSource = CpuValues[cpu.SelectedIndex];
+                config.CpuSensor = sensor.Text.Trim();
+                config.NvidiaEnabled = nvidia.IsChecked == true;
+            }
+            else if (editedPage == 2)
+            {
+                config.PowerSource = PowerValues[power.SelectedIndex];
+                config.HomeAssistantUrl = haUrl.Text.Trim();
+                config.HomeAssistantEntity = haEntity.Text.Trim();
+            }
+            else return;
+            if (apply && !ConfirmRestart()) return;
+            config.CollectorRevision = Guid.NewGuid().ToString("N");
+            string snapshot = editedPage == 1 ? CollectionFingerprint() : PowerFingerprint();
+            bool saved = false;
+            await RunAction(apply ? "正在保存并重新启动…" : "正在保存设置…",
+                apply ? "设置已应用，已确认新采样。" : "设置已保存，重启监控后生效。", delegate {
+                    DesktopServices.SaveSettings(config);
+                    saved = true;
+                    if (apply) DesktopServices.RestartAndWait(config);
+                });
+            if (!saved || closed) return;
+            configuredPort = config.Port;
+            savedRevision = config.CollectorRevision;
+            if (editedPage == 1) collectionSnapshot = snapshot;
+            else powerSnapshot = snapshot;
+            UpdateStatusControls();
+            if (page == 3) RefreshRemote(true);
+        }
+        catch (Exception error) { ShowError(error); }
+    }
+
+    private StackPanel BuildPower()
+    {
+        var result = Page();
+        Add(result, Card("整机功耗来源", "自动模式优先使用已保存的米家插座。", power));
+        Add(result, Section("米家智能插座"));
+        var scan = ActionButton("生成二维码", true);
+        scan.Click += async delegate
+        {
+            var setup = new XiaomiSetupWindow(this);
+            if (setup.ShowDialog() != true) return;
+            xiaomiStatus.Text = "已连接「" + setup.SavedName + "」。凭据已加密保存，可随时重新扫码更新。";
+            message.Text = String.Format("已保存米家插座 · 验证读数 {0:0.#} W", setup.SavedWatts);
+            message.Foreground = DesktopAppearance.Live;
+            await RefreshStatus();
+        };
+        Add(result, Card("扫码连接插座", xiaomiStatus, scan));
+        Add(result, Section("Home Assistant"));
+        Add(result, Card("Home Assistant 地址", "例如 http://homeassistant.local:8123", haUrl));
+        Add(result, Card("功率实体", "填写以 W 或 kW 上报的 sensor 实体。", haEntity));
+        Add(result, Card("Home Assistant 令牌", "访问令牌由当前 Windows 账户加密保存。", haToken));
+        var saveHa = ActionButton("保存 HA 令牌");
+        saveHa.Click += async delegate {
+            string secret = haToken.Text.Trim();
+            if (await RunAction("正在保存令牌…", "Home Assistant 令牌已保存。", delegate { DesktopServices.SaveCredential("HomeAssistant", "", secret); }))
+                haToken.Clear();
+        };
+        Add(result, Card("Home Assistant 凭据存储", "切换电脑或 Windows 账户后需重新填写。", saveHa));
+        return result;
+    }
+
+    private StackPanel BuildRemote()
+    {
+        var result = Page();
+        enableRemote.Click += async delegate { await ChangeRemote("Enable"); };
+        disableRemote.Click += async delegate { await ChangeRemote("Disable"); };
+        openRemote.Click += delegate { if (remote != null && !String.IsNullOrEmpty(remote.PrivateUrl)) OpenTarget(remote.PrivateUrl); };
+        var refresh = ActionButton("刷新状态");
+        refresh.Click += delegate { RefreshRemote(true); };
+        Add(result, Card("Tailscale Serve", remoteMessage, refresh));
+        Add(result, Card("私有网址", remoteAddress, openRemote));
+        Add(result, Card("HTTPS 转发", "已获授权的 tailnet 设备可以访问监控。", Buttons(enableRemote, disableRemote)));
+        Add(result, Card("IPv6 视频直连", networkDiagnostics));
+        Add(result, Section("安装与授权"));
+        var instructions = ActionButton("Tailscale 安装说明");
+        instructions.Click += delegate { OpenTarget("https://tailscale.com/docs/install/windows"); };
+        var help = ActionButton("HTTPS 配置帮助");
+        help.Click += delegate { OpenTarget("https://tailscale.com/docs/features/tailscale-serve"); };
+        Add(result, Card("Tailscale 帮助", "新设备需登录 Tailscale，并按提示启用 HTTPS。", Buttons(instructions, help)));
+        return result;
+    }
+
+    private StackPanel BuildDiagnostics()
+    {
+        var result = Page();
+        var refresh = ActionButton("刷新诊断");
+        refresh.Click += async delegate { await RefreshStatus(true); };
+        Add(result, Card("运行状态", diagnostics, refresh));
+        Add(result, Card("最近成功的传感器读数", temperatureDiagnostics));
+        Add(result, Section("界面渲染"));
+        hardwareAcceleration.Requested += async delegate
+        {
+            if (forceSoftware) return;
+            bool enabled = hardwareAcceleration.IsChecked != true;
+            await RunAction("正在保存渲染设置…", enabled ? "已开启硬件加速设置。" : "已切换到软件渲染。",
+                delegate { DesktopServices.SaveHardwareAcceleration(enabled); },
+                delegate { ApplyHardwareAcceleration(enabled); });
+        };
+        Add(result, Card("硬件加速", graphics, hardwareAcceleration));
+        var logs = ActionButton("打开运行日志目录");
+        logs.Click += delegate {
+            try { Directory.CreateDirectory(DesktopServices.StateDirectory); OpenTarget(DesktopServices.StateDirectory); }
+            catch (Exception error) { ShowError(error); }
+        };
+        var folder = ActionButton("打开项目目录");
+        folder.Click += delegate { OpenTarget(DesktopServices.Root); };
+        Add(result, Section("文件"));
+        Add(result, Card("运行日志", "监控启动失败时，可以查看 monitor.stderr.log。", logs));
+        Add(result, Card("项目文件", "程序、设置和本机采集数据的目录。", folder));
+        return result;
+    }
+
+    private async Task ChangeMonitor(string pending, string success, string mode)
+    {
+        await RunAction(pending, success, delegate { DesktopServices.Control(mode); });
+    }
+
+    private async Task ChangeRemote(string mode)
+    {
+        if (status == null) return;
+        int targetPort = status.ActivePort > 0 ? status.ActivePort : status.DesiredPort;
+        await RunAction("正在处理私有访问…", "已完成操作，正在更新私有访问状态。", delegate {
+            var action = new ProcessStartInfo(typeof(MonitorDesktop).Assembly.Location, "--private " + mode + " " + targetPort)
+            {
+                UseShellExecute = true, Verb = "runas", WorkingDirectory = DesktopServices.Root
+            };
+            using (var child = Process.Start(action))
+            {
+                child.WaitForExit();
+                if (child.ExitCode != 0) throw new InvalidOperationException("私有访问配置未完成。");
+            }
+        });
+        RefreshRemote(true);
+    }
+
+    private async Task<bool> RunAction(string pending, string success, Action action, Action apply = null)
+    {
+        if (working) return false;
+        working = true;
+        freshStatusRequired = true;
+        statusRevision++;
+        message.Text = pending;
+        message.Foreground = Muted;
+        UpdateStatusControls();
+        bool completed = false;
+        try
+        {
+            await Task.Run(action);
+            if (!closed)
+            {
+                if (apply != null) apply();
+                message.Text = success;
+                message.Foreground = DesktopAppearance.Live;
+            }
+            completed = true;
+        }
+        catch (Exception error)
+        {
+            if (!closed) ShowError(error);
+        }
+        finally
+        {
+            working = false;
+            if (!closed) UpdateStatusControls();
+        }
+        if (!closed) await RefreshStatus(true);
+        return completed;
+    }
+
+    private async Task RefreshStatus(bool afterAction = false)
+    {
+        if (working || closed) return;
+        if (checking)
+        {
+            refreshAfterAction |= afterAction;
+            return;
+        }
+        checking = true;
+        int revision = statusRevision;
+        try
+        {
+            bool migrate = startupMigration;
+            startupMigration = false;
+            var previous = status;
+            bool full = migrate || afterAction || previous == null || DateTime.UtcNow - taskRead >= TimeSpan.FromSeconds(60);
+            bool recoveryDue = DateTime.UtcNow - fallbackRead >= TimeSpan.FromSeconds(20);
+            var fresh = await Task.Run(delegate
+            {
+                if (migrate)
+                {
+                    try { DesktopServices.Control("SyncTrayStartup"); }
+                    catch (InvalidOperationException) { }
+                    catch (TimeoutException) { }
+                }
+                var sample = full ? null : DesktopServices.Health(previous);
+                bool queryTasks = full || (sample == null && recoveryDue);
+                if (!queryTasks) return Tuple.Create(previous, sample, false);
+                var windows = DesktopServices.Status();
+                return Tuple.Create(windows, DesktopServices.Health(windows), true);
+            });
+            if (!closed && revision == statusRevision)
+            {
+                status = fresh.Item1;
+                health = fresh.Item2;
+                if (status != null) notifications.ObservePort(status.ActivePort);
+                if (fresh.Item3) taskRead = fallbackRead = DateTime.UtcNow;
+                statusReadFailed = false;
+                freshStatusRequired = false;
+                UpdateStatusControls();
+                if (page == 3) RefreshRemote();
+            }
+        }
+        catch (Exception)
+        {
+            if (!closed && revision == statusRevision)
+            {
+                statusReadFailed = true;
+                freshStatusRequired = false;
+                UpdateStatusControls();
+                diagnostics.Text = "无法读取监控任务状态，请刷新诊断或查看运行日志。";
+            }
+        }
+        finally { checking = false; }
+        if (refreshAfterAction)
+        {
+            refreshAfterAction = false;
+            await RefreshStatus(true);
+        }
+    }
+
+    private int RemoteTargetPort
+    {
+        get { return status == null ? configuredPort : status.ActivePort > 0 ? status.ActivePort : status.DesiredPort; }
+    }
+
+    private async void RefreshRemote(bool force = false)
+    {
+        if (closed) return;
+        if (checkingRemote)
+        {
+            remoteRefreshRequested |= force;
+            return;
+        }
+        int targetPort = RemoteTargetPort;
+        if (!force && remotePort == targetPort && DateTime.UtcNow - remoteRead < TimeSpan.FromSeconds(20)) return;
+
+        checkingRemote = true;
+        try
+        {
+            var fresh = await Task.Run(() => DesktopServices.Remote("Status", targetPort));
+            if (closed || targetPort != RemoteTargetPort) return;
+            remote = fresh;
+            remotePort = targetPort;
+            remoteRead = DateTime.UtcNow;
+            remoteMessage.Text = !fresh.Installed ? "未安装 Tailscale"
+                : !fresh.Connected ? "请先登录 Tailscale"
+                : !fresh.CanInspect ? "已连接。读取 Serve 状态需要管理员权限。"
+                : String.IsNullOrEmpty(fresh.PrivateUrl) ? "已连接。尚无匹配的私有转发。" : "私有访问已启用";
+            remoteAddress.Text = String.IsNullOrEmpty(fresh.PrivateUrl) ? fresh.HostName : fresh.PrivateUrl;
+            UpdateStatusControls();
+        }
+        catch (Exception)
+        {
+            if (!closed && targetPort == RemoteTargetPort)
+            {
+                remote = null;
+                remotePort = targetPort;
+                remoteRead = DateTime.UtcNow;
+                remoteMessage.Text = "无法读取 Tailscale 状态";
+                remoteAddress.Text = "—";
+                UpdateStatusControls();
+            }
+        }
+        finally
+        {
+            checkingRemote = false;
+            bool repeat = remoteRefreshRequested;
+            remoteRefreshRequested = false;
+            if (!closed && (repeat || (page == 3 && RemoteTargetPort != targetPort)))
+                RefreshRemote(repeat);
+        }
+    }
+
+    private void UpdateStatusControls()
+    {
+        bool running = status != null && status.ActivePort > 0;
+        bool starting = status != null && (status.State == "Running" || status.State == "Queued") && !running;
+        if (statusReadFailed) headline.Show("状态读取失败", MonitorStatusBadge.Tone.Warning);
+        else if (running && health == null) headline.Show("等待采集状态", MonitorStatusBadge.Tone.Waiting);
+        else if (running && !health.SampleAt.HasValue) headline.Show("正在准备首个采样", MonitorStatusBadge.Tone.Waiting);
+        else if (running && !health.SampleFresh) headline.Show("采样已过期", MonitorStatusBadge.Tone.Warning);
+        else if (running && !health.LogReadable) headline.Show("硬件在线 · 日志异常", MonitorStatusBadge.Tone.Warning);
+        else if (running) headline.Show("正在采集", MonitorStatusBadge.Tone.Active);
+        else if (status == null) headline.Show("读取状态中", MonitorStatusBadge.Tone.Waiting);
+        else if (starting) headline.Show("正在启动", MonitorStatusBadge.Tone.Waiting);
+        else if (status.PortInUse) headline.Show("端口已占用", MonitorStatusBadge.Tone.Warning);
+        else headline.Show("监控已关闭", MonitorStatusBadge.Tone.Idle);
+        localAddress.Text = running ? LocalUrl(status.ActivePort) : status == null ? "—" : LocalUrl(status.DesiredPort);
+        monitoring.IsChecked = running || starting;
+        bool canManage = !working && !freshStatusRequired && !statusReadFailed && status != null;
+        monitoring.IsEnabled = canManage && (monitoring.IsChecked == true || (status.NodeAvailable && !status.PortInUse));
+        restart.IsEnabled = canManage && running;
+        UpdateSaveControls();
+        hardwareAcceleration.IsEnabled = !working && !forceSoftware;
+        open.IsEnabled = running;
+        autostart.IsEnabled = canManage;
+        autostart.IsChecked = status != null && status.AutoStart;
+        bool currentRemote = remote != null && remotePort == RemoteTargetPort;
+        bool activeRemote = currentRemote && !String.IsNullOrEmpty(remote.PrivateUrl);
+        enableRemote.IsEnabled = canManage && running && currentRemote && remote.Connected && !activeRemote;
+        disableRemote.IsEnabled = canManage && running && (activeRemote || (currentRemote && remote.Connected && !remote.CanInspect));
+        openRemote.IsEnabled = running && activeRemote;
+        bool portChanged = running && status.ActivePort != status.DesiredPort;
+        reloadDescription.Text = portChanged ? "当前端口 " + status.ActivePort + " · 已保存 " + status.DesiredPort
+            + "。应用后请核对 Tailscale 转发。"
+            : running && health != null && !String.Equals(health.Revision, savedRevision, StringComparison.Ordinal)
+            ? "有设置待生效。重启监控后将检查新采样。" : "重启监控以应用已保存的采集和功耗设置。";
+        string direct = DescribeDirectStatus(health);
+        var viewer = health == null ? null : health.ViewerRoute;
+        string viewerText = viewer == null ? "暂无观看端连接结果" : (viewer.Route == "ipv6" ? "观看端 IPv6 直连成功"
+            : viewer.Reason == "direct_failed" ? "观看端直连失败，已回退。可核对观看端网络、入站规则和 DNS。"
+            : viewer.Reason == "no_grant" ? "观看端使用私有通道，未获得直连授权" : "观看端使用私有通道")
+            + " · " + FormatStamp(viewer.At);
+        networkDiagnostics.Text = direct + Environment.NewLine + viewerText
+            + (portChanged ? Environment.NewLine + "Serve 当前检查端口 " + status.ActivePort + "，应用后应转发至 " + status.DesiredPort : "");
+        if (status != null)
+        {
+            if (!xiaomiStatus.Text.StartsWith("已连接「", StringComparison.Ordinal))
+                xiaomiStatus.Text = status.XiaomiConfigured ? "已保存插座凭据，可随时重新扫码更新。"
+                    : "扫码后自动识别插座并保存凭据。";
+            diagnostics.Text = "Node.js　" + (status.NodeAvailable ? "可用" : "缺失")
+                + "　 ·　 HWiNFO　" + (status.HWiNFORunning ? "运行中" : "未运行") + Environment.NewLine
+                + "米家凭据　" + (status.XiaomiConfigured ? "已保存" : "未设置")
+                + "　 ·　 HA 令牌　" + (status.HomeAssistantConfigured ? "已保存" : "未设置") + Environment.NewLine
+                + "任务　" + status.TaskName + "　 ·　 " + status.State
+                + (status.LastResult.HasValue ? "　[" + status.LastResult.Value + "]" : "")
+                + (health == null ? "" : Environment.NewLine + "硬件采样 " + FormatStamp(health.SampleAt)
+                    + "　 ·　 日志扫描 " + FormatStamp(health.LastScan)
+                    + (health.ActiveJobs > 0 ? Environment.NewLine + "最近帧进展 " + FormatStamp(health.LastFrameAt) : ""));
+        }
+        temperatureDiagnostics.Text = health == null ? "暂无采样状态"
+            : SensorLine("CPU 温度", "Cpu", "°C") + Environment.NewLine
+            + SensorLine("GPU 温度", "Gpu", "°C") + Environment.NewLine
+            + SensorLine("整机功耗", "Power", "W");
+    }
+
+    private static string DescribeDirectStatus(CollectorHealth health)
+    {
+        if (health == null) return "等待后台状态";
+        var direct = health.Direct;
+        if (direct == null) return "当前后台未报告 IPv6 入口状态";
+        var issue = DirectIssue(direct.Reason);
+        if (issue != null) return issue;
+        var text = direct.Listening ? "本机正在监听" + (direct.Port.HasValue ? " · TCP " + direct.Port : "") : "本机入口未监听";
+        if (direct.Expires.HasValue) text += " · 证书到期 " + FormatStamp(direct.Expires);
+        if (direct.RenewalIssue != null) text += Environment.NewLine + "证书重载" + (DirectIssue(direct.RenewalIssue) ?? "失败。");
+        return text;
+    }
+
+    private static string DirectIssue(string reason)
+    {
+        switch (reason)
+        {
+            case "disabled": return "未启用 IPv6 视频直连";
+            case "starting": return "正在启动本机 IPv6 入口";
+            case "config_invalid": return "直连配置无法读取或无效。请检查 preview-direct.json。";
+            case "address_unavailable": return "未找到可绑定的 IPv6。请核对域名 AAAA 记录和 Windows 网卡地址。";
+            case "dns_unavailable": return "暂时无法查询公开 DNS。后台会自动重试。";
+            case "port_in_use": return "直连端口已被占用。请检查监听该端口的程序。";
+            case "port_denied": return "Windows 拒绝绑定直连端口。请检查端口保留和本机权限。";
+            case "listener_failed": return "本机 IPv6 监听失败。请查看运行日志。";
+            case "cert_missing": return "缺少证书或私钥文件。请核对配置路径。";
+            case "cert_hostname": return "证书域名与直连网址不一致。";
+            case "cert_not_yet_valid": return "证书尚未生效。请核对证书及系统时间。";
+            case "cert_expired": return "证书已过期。请续签直连证书。";
+            case "cert_invalid": return "证书或私钥无法加载。请检查 PEM 文件和证书配对。";
+            default: return null;
+        }
+    }
+
+    private static string FormatStamp(long? value)
+    {
+        return value.HasValue ? DateTimeOffset.FromUnixTimeMilliseconds(value.Value).ToLocalTime().ToString("MM/dd HH:mm:ss") : "—";
+    }
+
+    private string SensorLine(string label, string key, string unit)
+    {
+        SensorReading reading;
+        if (health.Sensors == null || !health.Sensors.TryGetValue(key, out reading) || !reading.Enabled) return label + " · 未启用";
+        if (!reading.Value.HasValue) return label + " · 等待读数";
+        return String.Format("{0} · {1:0.#} {2} · {3} · {4}{5}", label, reading.Value.Value, unit,
+            reading.Source, FormatStamp(reading.At), reading.Fresh ? "" : "（上次成功）");
+    }
+
+    internal Task TrayChange(bool running)
+    {
+        return running ? ChangeMonitor("正在关闭…", "监控已关闭。", "StopMonitor")
+            : ChangeMonitor("正在启动…", "已请求启动监控。", "StartMonitor");
+    }
+    private void ShowError(Exception error)
+    {
+        message.Text = "操作未完成";
+        message.Foreground = Accent;
+        MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private void OpenTarget(string target)
+    {
+        try { DesktopServices.Open(target); }
+        catch (Exception error) { ShowError(error); }
+    }
+
+    private static string LocalUrl(int value) { return "http://127.0.0.1:" + value + "/"; }
+    private static string FullPath(string path) { return String.IsNullOrWhiteSpace(path) ? "" : Path.GetFullPath(path.Trim()); }
+
+    private static StackPanel Page()
+    {
+        return new StackPanel { Margin = new Thickness(0, 0, 13, 5) };
+    }
+
+    private static void Add(StackPanel page, FrameworkElement item)
+    {
+        page.Children.Add(item);
+    }
+
+    private static FrameworkElement Card(string heading, string description, FrameworkElement action = null)
+    {
+        return Card(heading, Text(description, 13, Muted), action);
+    }
+
+    private static TextBlock Section(string name)
+    {
+        var label = Text(name, 15, Ink, true);
+        label.Margin = new Thickness(2, 22, 0, 11);
+        return label;
+    }
+
+    private static Border Card(string heading, TextBlock detail, FrameworkElement action = null)
+    {
+        var layout = new Grid();
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(55, GridUnitType.Star) });
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(45, GridUnitType.Star) });
+        var summary = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var name = Text(heading, 15, Ink, true);
+        name.Margin = new Thickness(0, 0, 0, 5);
+        detail.TextWrapping = TextWrapping.Wrap;
+        summary.Children.Add(name);
+        summary.Children.Add(detail);
+        layout.Children.Add(summary);
+
+        if (action != null)
+        {
+            var field = action as SettingField;
+            if (field != null) field.SetAccessibleName(heading);
+            var number = action as NumberField;
+            if (number != null) number.SetAccessibleName(heading);
+            var combo = action as ComboBox;
+            if (combo != null) AutomationProperties.SetName(combo, heading);
+            action.VerticalAlignment = VerticalAlignment.Center;
+            action.HorizontalAlignment = action is SettingField ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
+            action.Margin = new Thickness(15, 0, 0, 0);
+            Place(layout, action, 1, 0);
+        }
+        else Grid.SetColumnSpan(summary, 2);
+
+        return new Border
+        {
+            Child = layout, MinHeight = 77, CornerRadius = new CornerRadius(8),
+            Background = DesktopAppearance.Card, BorderBrush = DesktopAppearance.Edge, BorderThickness = new Thickness(1),
+            Padding = new Thickness(18, 13, 18, 13), Margin = new Thickness(0, 0, 0, 9)
+        };
+    }
+
+    private static WrapPanel Buttons(params Button[] children)
+    {
+        var buttons = new WrapPanel();
+        foreach (var child in children)
+        {
+            child.Margin = new Thickness(4, 3, 0, 3);
+            buttons.Children.Add(child);
+        }
+        return buttons;
+    }
+
+    private Grid DirectoryPicker(SettingField field, string label)
+    {
+        var line = new Grid { MinWidth = 151 };
+        line.ColumnDefinitions.Add(new ColumnDefinition());
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        field.SetAccessibleName(label);
+        line.Children.Add(field);
+        var browse = ActionButton("浏览");
+        AutomationProperties.SetName(browse, "浏览" + label);
+        browse.Margin = new Thickness(7, 0, 0, 0);
+        browse.Click += delegate
+        {
+            using (var dialog = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                var owner = new System.Windows.Forms.NativeWindow();
+                owner.AssignHandle(new WindowInteropHelper(this).Handle);
+                try
+                {
+                    if (dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK)
+                        field.Text = dialog.SelectedPath;
+                }
+                finally { owner.ReleaseHandle(); }
+            }
+        };
+        Place(line, browse, 1, 0);
+        return line;
+    }
+
+    private static void Place(Grid grid, FrameworkElement child, int column, int row)
+    {
+        Grid.SetColumn(child, column);
+        Grid.SetRow(child, row);
+        grid.Children.Add(child);
+    }
+
+    private static TextBlock Text(string content, double size, Brush tone, bool strong = false)
+    {
+        return new TextBlock { Text = content, FontSize = size, Foreground = tone,
+            FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal };
+    }
+
+    private static Button ActionButton(string name, bool primary = false)
+    {
+        var button = new Button { Content = name, HorizontalContentAlignment = HorizontalAlignment.Center };
+        return primary ? DesktopAppearance.Style(button, "PrimaryButton") : button;
+    }
+
+    private static ComboBox SelectBox(params string[] choices)
+    {
+        return new ComboBox { ItemsSource = choices, Width = 186 };
+    }
+}
+
