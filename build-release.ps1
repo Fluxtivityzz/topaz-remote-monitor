@@ -35,13 +35,14 @@ $bundle = Join-Path $staging 'Topaz Monitor'
 $bundleRuntime = Join-Path $bundle 'runtime'
 $archive = Join-Path $out 'Topaz-Remote-Monitor-Windows-x64.zip'
 $temporaryZip = Join-Path $staging 'bundle.zip'
-$sources = @('TopazMonitorLauncher.cs','WindowsProcessJob.cs','DesktopServices.cs','MonitorDesktop.cs','DesktopAppearance.cs','DesktopFields.cs','DesktopShell.cs','DesktopNotifications.cs','XiaomiSetupWindow.cs')
+$sources = @('TopazMonitorLauncher.cs','WindowsProcessJob.cs','DesktopServices.cs','MonitorDesktop.cs','MonitorRemoteSettings.cs','DesktopRemoteClient.cs','DesktopAppearance.cs','DesktopFields.cs','DesktopShell.cs','DesktopNotifications.cs','XiaomiSetupWindow.cs')
 $payload = $sources + @(
     'README.md','build-release.ps1','build-icon.ps1','TopazMonitor.ico','TopazMonitor.manifest','DesktopTheme.xaml','index.html','app.js','style.css','monitor.mjs','monitor-settings.mjs',
     'monitor-control.ps1','tailscale-private.ps1','topaz-log.mjs','video-preview.mjs','video-preview.js','mp4-live.mjs','preview-direct.mjs',
     'smooth-preview.mjs','smooth-player.js','preview-storage.mjs',
     'preview-cache.js','preview-cache-worker.js','preview-bookmarks.js','preview-difference.js','preview-navigation.js','renew-preview-certificate.ps1','cpu-temperature.ps1','windows-gpu.ps1',
-    'xiaomi-plug.mjs','xiaomi-cloud.mjs','xiaomi-setup.mjs','xiaomi-cloud-LICENSE','windows-credentials.mjs','configure-xiaomi-plug.ps1'
+    'xiaomi-plug.mjs','xiaomi-cloud.mjs','xiaomi-setup.mjs','xiaomi-cloud-LICENSE','windows-credentials.mjs','configure-xiaomi-plug.ps1',
+    'remote-access.mjs','remote-auth.mjs','remote-login.html','remote-login.css','remote-client.js'
 )
 
 try {
@@ -49,10 +50,14 @@ try {
     foreach ($file in $payload) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $bundle
     }
+    $vendor = New-Item -ItemType Directory -Path (Join-Path $bundle 'vendor')
+    foreach ($file in @('qrcode-generator-2.0.4.mjs', 'qrcode-generator-LICENSE.txt')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "vendor\$file") -Destination $vendor.FullName
+    }
     $bundleDocs = New-Item -ItemType Directory -Path (Join-Path $bundle 'docs')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs\guide.md') -Destination $bundleDocs.FullName
     $bundleImages = New-Item -ItemType Directory -Path (Join-Path $bundle 'docs\assets')
-    foreach ($file in @('banner.svg', 'dashboard.png')) {
+    foreach ($file in @('banner.svg', 'dashboard.png', 'desktop-remote.png')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "docs\assets\$file") -Destination $bundleImages.FullName
     }
     $bundleFonts = New-Item -ItemType Directory -Path (Join-Path $bundle 'fonts')

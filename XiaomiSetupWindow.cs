@@ -59,20 +59,9 @@ internal sealed class XiaomiSetupWindow : Window
 
     internal XiaomiSetupWindow(Window owner)
     {
-        Owner = owner;
         Title = "连接米家智能插座";
-        Width = 500;
-        SizeToContent = SizeToContent.Height;
-        ResizeMode = ResizeMode.NoResize;
-        ShowInTaskbar = false;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        UseLayoutRounding = true;
-        Background = DesktopAppearance.Canvas;
-        Foreground = DesktopAppearance.Text;
-        FontFamily = owner.FontFamily;
-        FontSize = 14;
         var content = new StackPanel { Margin = new Thickness(26, 21, 26, 23) };
-        Content = content;
+        DesktopAppearance.SetDialogLayout(this, owner, content, 500);
         content.Children.Add(new TextBlock
         {
             Text = "米家扫码登录", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 9)
@@ -91,7 +80,7 @@ internal sealed class XiaomiSetupWindow : Window
         content.Children.Add(status);
         AutomationProperties.SetName(devices, "选择供这台电脑使用的米家插座");
         content.Children.Add(devices);
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+        var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 18, 0, 0) };
         actions.Children.Add(generate);
         actions.Children.Add(DesktopAppearance.Style(save, "PrimaryButton"));

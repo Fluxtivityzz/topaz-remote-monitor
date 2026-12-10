@@ -146,13 +146,16 @@ export function directVideo(dataDir, respondPreview, hasJob) {
     let listener = null;
     let listenerIssue = null;
     let refreshing = false;
+    let stopped = false;
 
-    function retireListener() {
-      if (!listener) return;
+    function retireListener(immediate = false) {
+      if (!listener) return Promise.resolve();
       const { server, sockets } = listener;
       listener = null;
-      const drain = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 10_000).unref();
-      server.close(() => clearTimeout(drain));
+      const disconnect = () => { for (const socket of sockets) socket.destroy(); };
+      if (immediate) disconnect();
+      const drain = setTimeout(disconnect, 10_000).unref();
+      return new Promise(resolve => server.close(() => { clearTimeout(drain); resolve(); }));
     }
 
     function listen(host) {
@@ -162,6 +165,7 @@ export function directVideo(dataDir, respondPreview, hasJob) {
         settings: { maxConcurrentStreams: 24 }, maxSessionMemory: 16,
       }, accept);
       const sockets = new Set();
+      const sessions = new Set();
       const candidate = { server, host, sockets };
       listener = candidate;
       server.maxConnections = 32;
@@ -170,6 +174,12 @@ export function directVideo(dataDir, respondPreview, hasJob) {
         sockets.add(socket);
         socket.once('close', () => sockets.delete(socket));
       });
+      server.on('session', session => {
+        sessions.add(session);
+        session.on('error', () => session.destroy());
+        session.once('close', () => sessions.delete(session));
+      });
+      server.once('stop-preview', () => { for (const session of sessions) session.destroy(); });
       server.on('error', error => {
         if (listener !== candidate) return;
         const reason = { EADDRNOTAVAIL: 'address_unavailable', EADDRINUSE: 'port_in_use', EACCES: 'port_denied' }[error.code] ?? 'listener_failed';
@@ -187,6 +197,7 @@ export function directVideo(dataDir, respondPreview, hasJob) {
         const current = local.has(listener?.host) ? listener.host : null;
         if (!current) retireListener();
         const { host, reason } = await resolveBindAddress(direct.hostname, local, current);
+        if (stopped) return;
         if (reason === 'dns_unavailable' && current && listener?.server.listening) return;
         if (!host) {
           listenerIssue = reason;
@@ -202,7 +213,7 @@ export function directVideo(dataDir, respondPreview, hasJob) {
     }
 
     async function refresh() {
-      if (refreshing) return;
+      if (refreshing || stopped) return;
       refreshing = true;
       try {
         const next = tlsOptions();
@@ -222,10 +233,16 @@ export function directVideo(dataDir, respondPreview, hasJob) {
       } finally { refreshing = false; }
     }
     void refresh();
-    setInterval(refresh, addressCheckMs).unref();
+    const maintenance = setInterval(refresh, addressCheckMs).unref();
 
     return {
       origin: direct.origin,
+      stop() {
+        stopped = true;
+        clearInterval(maintenance);
+        listener?.server.emit('stop-preview');
+        return retireListener(true);
+      },
       status() {
         const expires = credentials ? Date.parse(credentials.x509.validTo) : null;
         const listening = listener?.server.listening ?? false;

@@ -1,10 +1,12 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Markup;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
@@ -37,6 +39,39 @@ internal static class DesktopAppearance
     {
         control.SetResourceReference(FrameworkElement.StyleProperty, key);
         return control;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    internal static void ApplyDarkTitleBar(Window window)
+    {
+        if (SystemParameters.HighContrast) return;
+        IntPtr handle = new WindowInteropHelper(window).Handle;
+        int enabled = 1;
+        if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
+            DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
+    }
+
+    internal static void SetDialogLayout(Window window, Window owner, FrameworkElement content, double width)
+    {
+        window.Owner = owner;
+        window.Icon = owner.Icon;
+        window.Background = Canvas;
+        window.Foreground = Text;
+        window.FontFamily = owner.FontFamily;
+        window.FontSize = 14;
+        window.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        window.MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 44);
+        window.Width = Math.Min(width, Math.Max(320, SystemParameters.WorkArea.Width - 48));
+        window.ResizeMode = ResizeMode.NoResize;
+        window.SizeToContent = SizeToContent.Height;
+        window.ShowInTaskbar = false;
+        window.UseLayoutRounding = true;
+        window.SnapsToDevicePixels = true;
+        window.Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, PanningMode = PanningMode.VerticalOnly };
+        window.SourceInitialized += delegate { ApplyDarkTitleBar(window); };
     }
 }
 

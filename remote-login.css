@@ -1,0 +1,24 @@
+@font-face {
+  font-family: Topaz CJK;
+  src: url('/fonts/noto-sans-sc-ui-v1.woff2') format('woff2');
+  font-display: swap;
+}
+
+:root { color-scheme: dark; font-family: system-ui, 'Topaz CJK', sans-serif; color: #ebf1fa; background: #0d1219; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 24px; }
+.access-card { width: min(100%, 440px); background: #131d28; border: 1px solid #2b3b4c; border-radius: 20px; padding: clamp(22px, 7vw, 36px); }
+.access-brand { color: #ffba92; font-size: .875rem; font-weight: 650; }
+h1 { font-size: 1.75rem; margin: 12px 0 8px; line-height: 1.25; }
+p { color: #aebdd0; line-height: 1.65; overflow-wrap: anywhere; margin: 0; }
+form { display: grid; gap: 10px; margin-top: 22px; }
+label { color: #c5d3e4; font-size: .875rem; }
+input, button { font: inherit; color: inherit; min-height: 46px; border: 1px solid #415569; border-radius: 10px; padding: 9px 13px; max-width: 100%; }
+input { background: #0e1722; }
+button { background: #24384a; cursor: pointer; align-self: start; }
+button:hover { background: #304962; }
+button:disabled { opacity: .55; cursor: wait; }
+button:focus-visible, input:focus-visible { outline: 2px solid #93bfff; outline-offset: 3px; }
+output { display: block; margin-top: 20px; font-size: clamp(1.7rem, 8vw, 2.8rem); font-weight: 650; letter-spacing: .16em; font-variant-numeric: tabular-nums; color: #ffba92; }
+#remote-retry { margin-top: 18px; }

@@ -89,7 +89,8 @@ export function smoothPreview({ findJob, describe, findFfmpeg, localVideo, sendM
     const json = (state, extra = {}) => res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       .end(JSON.stringify({ state, ...extra }));
     const session = sessions.get(id);
-    if (session && session.job !== job.id) return res.writeHead(404).end();
+    const viewer = req.topazRemoteDevice;
+    if (session && (session.job !== job.id || session.viewer !== viewer)) return res.writeHead(404).end();
     if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return res.writeHead(403).end();
     if (req.method === 'POST') {
       if (req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['content-type'] !== 'application/json')
@@ -98,8 +99,11 @@ export function smoothPreview({ findJob, describe, findFfmpeg, localVideo, sendM
         const profile = Object.hasOwn(profiles, profileName) ? profiles[profileName] : null;
         if (!profile || (session && session.profile !== profile)) return res.writeHead(400).end();
         if (!session && sessions.size >= maxSessions) return res.writeHead(503).end();
+        if (!session && viewer && [...sessions.values()].filter(item => item.viewer === viewer).length >= 2) {
+          return res.writeHead(429, { 'Retry-After': '1' }).end();
+        }
         if (session) session.used = Date.now();
-        else sessions.set(id, { job: job.id, profile, segments: new Map(), used: Date.now() });
+        else sessions.set(id, { job: job.id, profile, viewer, segments: new Map(), used: Date.now() });
       } else if (action === 'close') close(id);
       else return res.writeHead(400).end();
       return res.writeHead(204).end();
@@ -153,6 +157,9 @@ export function smoothPreview({ findJob, describe, findFfmpeg, localVideo, sendM
   }
 
   return {
+    closeDevice(viewer) {
+      for (const [id, session] of sessions) if (session.viewer === viewer) close(id);
+    },
     segment(req, res, url) {
       const job = findJob(url.searchParams.get('job'));
       const id = url.searchParams.get('session');
@@ -163,7 +170,7 @@ export function smoothPreview({ findJob, describe, findFfmpeg, localVideo, sendM
     media(req, res, url) {
       const session = sessions.get(url.searchParams.get('smooth'));
       const side = url.searchParams.get('side');
-      if (!session || side !== 'source' && side !== 'output' || session.job !== url.searchParams.get('job') ||
+      if (!session || session.viewer !== req.topazRemoteDevice || side !== 'source' && side !== 'output' || session.job !== url.searchParams.get('job') ||
           !findJob(session.job)) return res.writeHead(404).end();
       for (const entry of session.segments.values()) {
         const item = entry.ready && entry[side];

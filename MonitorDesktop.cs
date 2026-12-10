@@ -2,7 +2,6 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -11,13 +10,14 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
-internal sealed class MonitorDesktop : Window
+internal sealed partial class MonitorDesktop : Window
 {
+    private enum DesktopPage { Overview, Remote, Devices, Collection, Hardware, Application, Diagnostics }
     private static readonly Brush Ink = DesktopAppearance.Text;
     private static readonly Brush Muted = DesktopAppearance.Secondary;
     private static readonly Brush Accent = DesktopAppearance.Brand;
-    private static readonly string[] PageNames = { "概览", "采集与历史", "功耗来源", "私有访问", "诊断" };
-    private static readonly string[] PageIcons = { "\uE80F", "\uE713", "\uE945", "\uE71B", "\uE946" };
+    private static readonly string[] PageNames = { "概览", "远程访问", "配对设备", "采集与历史", "硬件与功耗", "应用设置", "诊断" };
+    private static readonly string[] PageIcons = { "\uE80F", "\uE71B", "\uE772", "\uE9D9", "\uE945", "\uE713", "\uE946" };
     private static readonly string[] CpuValues = { "auto", "hwinfo", "libre", "off" };
     private static readonly string[] PowerValues = { "auto", "xiaomi", "ha", "off" };
 
@@ -43,11 +43,9 @@ internal sealed class MonitorDesktop : Window
     private readonly SettingField haToken = new SettingField("输入访问令牌", true);
     private readonly TextBlock localAddress = Text("正在检查…", 14, Muted);
     private readonly TextBlock remoteMessage = Text("正在检查 Tailscale…", 14, Muted);
-    private readonly TextBlock remoteAddress = Text("—", 13, Muted);
     private readonly TextBlock diagnostics = Text("正在读取诊断信息…", 14, Muted);
     private readonly TextBlock temperatureDiagnostics = Text("—", 13, Muted);
-    private readonly TextBlock networkDiagnostics = Text("—", 13, Muted);
-    private readonly TextBlock reloadDescription = Text("重启监控以应用已保存的采集和功耗设置。", 13, Muted);
+    private readonly TextBlock reloadDescription = Text("重新加载已保存的采集设置。", 13, Muted);
     private readonly TextBlock graphics = Text("", 14, Muted);
     private readonly SettingSwitch hardwareAcceleration = new SettingSwitch("硬件加速", true);
     private readonly SettingSwitch monitoring = new SettingSwitch("后台监控", true);
@@ -59,7 +57,9 @@ internal sealed class MonitorDesktop : Window
     private readonly SettingSwitch exportNotices = new SettingSwitch("导出通知", true);
     private readonly Button enableRemote = ActionButton("配置私有访问", true);
     private readonly Button disableRemote = ActionButton("关闭此转发");
-    private readonly Button openRemote = ActionButton("打开私有网页");
+    private readonly Button openRemote = ActionButton("打开网页");
+    private readonly Button copyRemote = ActionButton("复制网址");
+    private readonly Button remoteSetup = ActionButton("查看设置");
 
     private MonitorStatus status;
     private CollectorHealth health;
@@ -93,13 +93,13 @@ internal sealed class MonitorDesktop : Window
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        MinWidth = 850;
-        MinHeight = 620;
+        MinWidth = 720;
+        MinHeight = 520;
         Width = 1060;
         Height = 745;
 
         var split = new Grid { Background = DesktopAppearance.Shell };
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(218) });
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(186) });
         split.ColumnDefinitions.Add(new ColumnDefinition());
         Content = split;
         var rail = BuildRail();
@@ -109,9 +109,9 @@ internal sealed class MonitorDesktop : Window
         rail.SizeChanged += delegate { Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(AlignRail)); };
 
         var main = new Grid { Background = DesktopAppearance.Canvas };
-        main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(84) });
+        main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(78) });
         main.RowDefinitions.Add(new RowDefinition());
-        main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) });
+        main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Place(split, main, 1, 0);
         var header = new DockPanel { Margin = new Thickness(28, 5, 32, 0) };
         title.VerticalAlignment = VerticalAlignment.Center;
@@ -124,10 +124,6 @@ internal sealed class MonitorDesktop : Window
         saveAndApply.Click += async delegate { await SaveEdits(true); };
         DockPanel.SetDock(headline, Dock.Right);
         header.Children.Add(headline);
-        DockPanel.SetDock(saveAndApply, Dock.Right);
-        header.Children.Add(saveAndApply);
-        DockPanel.SetDock(saveSettings, Dock.Right);
-        header.Children.Add(saveSettings);
         header.Children.Add(title);
         main.Children.Add(header);
 
@@ -158,7 +154,7 @@ internal sealed class MonitorDesktop : Window
 
         var viewport = new Grid { Margin = new Thickness(28, 0, 18, 0), ClipToBounds = true };
         Place(main, viewport, 0, 1);
-        var content = new[] { BuildOverview(), BuildCollection(), BuildPower(), BuildRemote(), BuildDiagnostics() };
+        var content = new[] { BuildOverview(), BuildRemote(), BuildDevicesPage(), BuildCollection(), BuildPower(), BuildApplication(), BuildDiagnostics() };
         for (int index = 0; index < content.Length; index++)
         {
             pages[index] = new ScrollViewer
@@ -171,12 +167,17 @@ internal sealed class MonitorDesktop : Window
             };
             viewport.Children.Add(pages[index]);
         }
-        message.Margin = new Thickness(28, 0, 24, 0);
+        var footer = new DockPanel { Margin = new Thickness(28, 4, 30, 10), MinHeight = 24 };
+        DockPanel.SetDock(saveAndApply, Dock.Right);
+        footer.Children.Add(saveAndApply);
+        DockPanel.SetDock(saveSettings, Dock.Right);
+        footer.Children.Add(saveSettings);
         message.VerticalAlignment = VerticalAlignment.Center;
-        message.TextTrimming = TextTrimming.CharacterEllipsis;
-        Place(main, message, 0, 2);
+        message.TextWrapping = TextWrapping.Wrap;
+        footer.Children.Add(message);
+        Place(main, footer, 0, 2);
 
-        SelectPage(0);
+        SelectPage(DesktopPage.Overview);
         UpdateStatusControls();
         timer.Tick += async delegate { await RefreshStatus(); };
         SourceInitialized += delegate { InitializeRendering(); };
@@ -219,18 +220,9 @@ internal sealed class MonitorDesktop : Window
         await RefreshStatus();
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
-
     private void InitializeRendering()
     {
-        if (!SystemParameters.HighContrast)
-        {
-            IntPtr handle = new WindowInteropHelper(this).Handle;
-            int enabled = 1;
-            if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
-                DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
-        }
+        DesktopAppearance.ApplyDarkTitleBar(this);
         RenderCapability.TierChanged += UpdateRendering;
         UpdateRendering(this, EventArgs.Empty);
     }
@@ -268,13 +260,20 @@ internal sealed class MonitorDesktop : Window
     private Grid BuildRail()
     {
         var rail = new Grid { Margin = new Thickness(10, 12, 10, 9) };
-        for (int row = 0; row < 4; row++) rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(NavigationMotion.RailRowHeight) });
-        rail.RowDefinitions.Add(new RowDefinition());
-        rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(NavigationMotion.RailRowHeight) });
+        var item = new GridLength(NavigationMotion.RailRowHeight);
+        foreach (var height in new[] { new GridLength(28), item, item, item, new GridLength(35), item, item, item, new GridLength(1, GridUnitType.Star), item })
+            rail.RowDefinitions.Add(new RowDefinition { Height = height });
+        var overviewLabel = Text("工作台", 11, Muted, true);
+        overviewLabel.Margin = new Thickness(13, 2, 0, 0);
+        Place(rail, overviewLabel, 0, 0);
+        var settingsLabel = Text("设置", 11, Muted, true);
+        settingsLabel.Margin = new Thickness(13, 12, 0, 0);
+        Place(rail, settingsLabel, 0, 4);
+        int[] rows = { 1, 2, 3, 5, 6, 7, 9 };
         var iconFont = new FontFamily("Segoe MDL2 Assets");
         for (int index = 0; index < PageNames.Length; index++)
         {
-            int destination = index;
+            var destination = (DesktopPage)index;
             var label = new StackPanel { Orientation = Orientation.Horizontal };
             var icon = new TextBlock { Text = PageIcons[index], FontSize = 16, FontFamily = iconFont, Width = 31,
                 VerticalAlignment = VerticalAlignment.Center };
@@ -283,7 +282,7 @@ internal sealed class MonitorDesktop : Window
             var button = DesktopAppearance.Style(new Button { Content = label, Margin = new Thickness(0, 0, 0, NavigationMotion.RailItemGap) }, "RailButton");
             AutomationProperties.SetName(button, PageNames[index]);
             button.Click += delegate { SelectPage(destination); };
-            Place(rail, button, 0, index == PageNames.Length - 1 ? 5 : index);
+            Place(rail, button, 0, rows[index]);
             navigation[index] = button;
         }
         return rail;
@@ -306,8 +305,9 @@ internal sealed class MonitorDesktop : Window
         AlignRail();
     }
 
-    private void SelectPage(int index)
+    private void SelectPage(DesktopPage destination)
     {
+        int index = (int)destination;
         if (index == page) return;
         bool switching = page >= 0;
         if (switching)
@@ -324,7 +324,8 @@ internal sealed class MonitorDesktop : Window
         bool enhanced = RenderOptions.ProcessRenderMode != RenderMode.SoftwareOnly && RenderCapability.Tier >= (1 << 16);
         motion.SwitchPage(pages[index], direction, animate && enhanced);
         motion.MoveRail(navigation[index], animate, enhanced);
-        if (index == 3) RefreshRemote();
+        if (destination == DesktopPage.Remote) { RefreshRemote(); RefreshIpv6(); }
+        if (destination == DesktopPage.Devices) RefreshIpv6();
     }
 
     private StackPanel BuildOverview()
@@ -337,16 +338,26 @@ internal sealed class MonitorDesktop : Window
             else
                 await ChangeMonitor("正在启动…", "已请求启动监控。", "StartMonitor");
         };
-        Add(result, Card("后台监控", "采集导出进度和硬件读数。关闭窗口后继续运行。", monitoring));
+        open.Content = "打开本机网页";
         open.Click += delegate { if (status != null && status.ActivePort > 0) OpenTarget(LocalUrl(status.ActivePort)); };
-        Add(result, Card("本机网页", localAddress, open));
+        var openPreferred = ActionButton("打开远程网页");
+        openPreferred.Click += async delegate { await OpenPreferredRemote(); };
+        Add(result, Card("监控网页", localAddress, Buttons(open, openPreferred)));
+        Add(result, Section("采集服务"));
+        Add(result, Card("后台监控", "采集导出进度和硬件读数。关闭窗口后继续运行。", monitoring));
         restart.Click += async delegate {
             if (!ConfirmRestart()) return;
             await RunAction("正在重启监控…", "监控已重启，已确认新采样。", delegate {
                 DesktopServices.RestartAndWait(DesktopServices.ReadSettings());
             });
         };
-        Add(result, Card("重新加载配置", reloadDescription, restart));
+        Add(result, Card("重载设置", reloadDescription, restart));
+        return result;
+    }
+
+    private StackPanel BuildApplication()
+    {
+        var result = Page();
         Add(result, Section("启动"));
         autostart.Requested += async delegate {
             if (status == null) return;
@@ -371,40 +382,47 @@ internal sealed class MonitorDesktop : Window
             catch (UnauthorizedAccessException) { message.Text = "无法保存通知设置。请检查项目目录的写入权限。"; }
         };
         Add(result, Card("导出通知", "桌面应用在托盘时，通知导出完成、失败或长时间无进展。", exportNotices));
+        Add(result, Section("界面"));
+        hardwareAcceleration.Requested += async delegate
+        {
+            if (forceSoftware) return;
+            bool enabled = hardwareAcceleration.IsChecked != true;
+            await RunAction("正在保存渲染设置…", enabled ? "已开启硬件加速设置。" : "已切换到软件渲染。",
+                delegate { DesktopServices.SaveHardwareAcceleration(enabled); },
+                delegate { ApplyHardwareAcceleration(enabled); });
+        };
+        Add(result, Card("界面硬件加速", graphics, hardwareAcceleration));
         return result;
     }
 
     private StackPanel BuildCollection()
     {
         var result = Page();
-        Add(result, Card("本机网页端口", "网页只监听本机地址。更改端口后需在私有访问中核对转发。", port));
+        Add(result, Card("本机采集端口", "更改后请在「远程访问」核对 Tailscale 转发。", port));
         Add(result, Card("Topaz 日志目录", "留空时使用 Topaz Video 的 Windows 默认日志目录。", DirectoryPicker(logPath, "Topaz 日志目录")));
         Add(result, Card("数据库与凭据目录", "留空时使用项目下的 data。切换目录后会使用新目录中的历史和凭据。", DirectoryPicker(dataPath, "数据库与凭据目录")));
         Add(result, Section("采样与保留"));
         Add(result, Card("硬件采样间隔", "单位为秒。日志进度另行持续读取。", sample));
         Add(result, Card("历史保留天数", "缩短保留期后，重启监控会清理超期记录。", days));
-        Add(result, Section("硬件传感器"));
-        Add(result, Card("CPU 温度来源", "HWiNFO 需要在传感器设置中启用小工具上报。", cpu));
-        Add(result, Card("CPU 传感器名称", "留空自动选择，也可填与传感器界面一致的名称。", sensor));
-        Add(result, Card("GPU 采集", "读取温度、利用率、显存和可用的 GPU 引擎数据。", nvidia));
         return result;
     }
 
     private string CollectionFingerprint()
     {
-        return String.Join("\u001f", port.TextEditor.Text, sample.TextEditor.Text, days.TextEditor.Text, logPath.Text,
-            dataPath.Text, cpu.SelectedIndex.ToString(), sensor.Text, nvidia.IsChecked.ToString());
+        return String.Join("\u001f", port.TextEditor.Text, sample.TextEditor.Text, days.TextEditor.Text, logPath.Text, dataPath.Text);
     }
 
     private string PowerFingerprint()
     {
-        return String.Join("\u001f", power.SelectedIndex.ToString(), haUrl.Text, haEntity.Text);
+        return String.Join("\u001f", cpu.SelectedIndex.ToString(), sensor.Text, nvidia.IsChecked.ToString(), power.SelectedIndex.ToString(), haUrl.Text, haEntity.Text);
     }
 
     private void UpdateSaveControls()
     {
-        bool settingsPage = page == 1 || page == 2;
-        bool changed = page == 1 ? collectionSnapshot != CollectionFingerprint() : page == 2 && powerSnapshot != PowerFingerprint();
+        bool collection = page == (int)DesktopPage.Collection;
+        bool hardware = page == (int)DesktopPage.Hardware;
+        bool settingsPage = collection || hardware;
+        bool changed = collection ? collectionSnapshot != CollectionFingerprint() : hardware && powerSnapshot != PowerFingerprint();
         saveSettings.Visibility = saveAndApply.Visibility = settingsPage ? Visibility.Visible : Visibility.Collapsed;
         saveSettings.IsEnabled = saveAndApply.IsEnabled = changed && !working;
     }
@@ -422,8 +440,8 @@ internal sealed class MonitorDesktop : Window
         {
             if (working) return;
             var config = DesktopServices.ReadSettings();
-            int editedPage = page;
-            if (editedPage == 1)
+            var editedPage = (DesktopPage)page;
+            if (editedPage == DesktopPage.Collection)
             {
                 if (days.Value < config.RetentionDays && MessageBox.Show(this, "缩短历史保留期会在下次启动时清理超期记录。继续保存？",
                     Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
@@ -432,12 +450,12 @@ internal sealed class MonitorDesktop : Window
                 config.RetentionDays = days.Value;
                 config.LogDirectory = FullPath(logPath.Text);
                 config.DataDirectory = FullPath(dataPath.Text);
+            }
+            else if (editedPage == DesktopPage.Hardware)
+            {
                 config.CpuSource = CpuValues[cpu.SelectedIndex];
                 config.CpuSensor = sensor.Text.Trim();
                 config.NvidiaEnabled = nvidia.IsChecked == true;
-            }
-            else if (editedPage == 2)
-            {
                 config.PowerSource = PowerValues[power.SelectedIndex];
                 config.HomeAssistantUrl = haUrl.Text.Trim();
                 config.HomeAssistantEntity = haEntity.Text.Trim();
@@ -445,7 +463,7 @@ internal sealed class MonitorDesktop : Window
             else return;
             if (apply && !ConfirmRestart()) return;
             config.CollectorRevision = Guid.NewGuid().ToString("N");
-            string snapshot = editedPage == 1 ? CollectionFingerprint() : PowerFingerprint();
+            string snapshot = editedPage == DesktopPage.Collection ? CollectionFingerprint() : PowerFingerprint();
             bool saved = false;
             await RunAction(apply ? "正在保存并重新启动…" : "正在保存设置…",
                 apply ? "设置已应用，已确认新采样。" : "设置已保存，重启监控后生效。", delegate {
@@ -456,10 +474,10 @@ internal sealed class MonitorDesktop : Window
             if (!saved || closed) return;
             configuredPort = config.Port;
             savedRevision = config.CollectorRevision;
-            if (editedPage == 1) collectionSnapshot = snapshot;
+            if (editedPage == DesktopPage.Collection) collectionSnapshot = snapshot;
             else powerSnapshot = snapshot;
             UpdateStatusControls();
-            if (page == 3) RefreshRemote(true);
+            if (page == (int)DesktopPage.Remote) RefreshRemote(true);
         }
         catch (Exception error) { ShowError(error); }
     }
@@ -467,8 +485,12 @@ internal sealed class MonitorDesktop : Window
     private StackPanel BuildPower()
     {
         var result = Page();
+        Add(result, Section("硬件采集"));
+        Add(result, Card("CPU 温度来源", "使用 HWiNFO 时，请启用传感器小工具上报。", cpu));
+        Add(result, Card("CPU 传感器名称", "留空时自动选择。", sensor));
+        Add(result, Card("GPU 采集", "读取利用率、温度、显存和 GPU 引擎。", nvidia));
+        Add(result, Section("整机功耗"));
         Add(result, Card("整机功耗来源", "自动模式优先使用已保存的米家插座。", power));
-        Add(result, Section("米家智能插座"));
         var scan = ActionButton("生成二维码", true);
         scan.Click += async delegate
         {
@@ -479,39 +501,49 @@ internal sealed class MonitorDesktop : Window
             message.Foreground = DesktopAppearance.Live;
             await RefreshStatus();
         };
-        Add(result, Card("扫码连接插座", xiaomiStatus, scan));
-        Add(result, Section("Home Assistant"));
-        Add(result, Card("Home Assistant 地址", "例如 http://homeassistant.local:8123", haUrl));
-        Add(result, Card("功率实体", "填写以 W 或 kW 上报的 sensor 实体。", haEntity));
-        Add(result, Card("Home Assistant 令牌", "访问令牌由当前 Windows 账户加密保存。", haToken));
+        Add(result, Card("米家智能插座", xiaomiStatus, scan));
+        var home = new StackPanel();
+        Add(home, Card("服务地址", "例如 http://homeassistant.local:8123", haUrl));
+        Add(home, Card("功率实体", "填写以 W 或 kW 上报的 sensor 实体。", haEntity));
+        Add(home, Card("访问令牌", "由当前 Windows 账户加密保存。", haToken));
         var saveHa = ActionButton("保存 HA 令牌");
         saveHa.Click += async delegate {
             string secret = haToken.Text.Trim();
             if (await RunAction("正在保存令牌…", "Home Assistant 令牌已保存。", delegate { DesktopServices.SaveCredential("HomeAssistant", "", secret); }))
                 haToken.Clear();
         };
-        Add(result, Card("Home Assistant 凭据存储", "切换电脑或 Windows 账户后需重新填写。", saveHa));
+        Add(home, Card("凭据存储", "切换电脑或 Windows 账户后需重新填写。", saveHa));
+        var homeSettings = Disclosure("Home Assistant 设置", home);
+        homeSettings.IsExpanded = power.SelectedIndex == 2;
+        power.SelectionChanged += delegate { if (power.SelectedIndex == 2) homeSettings.IsExpanded = true; };
+        Add(result, homeSettings);
         return result;
     }
 
     private StackPanel BuildRemote()
     {
         var result = Page();
+        AddIpv6Settings(result);
         enableRemote.Click += async delegate { await ChangeRemote("Enable"); };
         disableRemote.Click += async delegate { await ChangeRemote("Disable"); };
         openRemote.Click += delegate { if (remote != null && !String.IsNullOrEmpty(remote.PrivateUrl)) OpenTarget(remote.PrivateUrl); };
+        copyRemote.Click += delegate { CopyRemoteAddress(remote == null ? null : remote.PrivateUrl); };
+        Add(result, Card("Tailscale 备用入口", remoteMessage, Buttons(openRemote, copyRemote, remoteSetup)));
+        Add(result, Card("默认远程入口", "用于概览里的「打开远程网页」。", remotePreference));
+        Add(result, Section("连接设置"));
+        Add(result, ipv6Editor);
         var refresh = ActionButton("刷新状态");
         refresh.Click += delegate { RefreshRemote(true); };
-        Add(result, Card("Tailscale Serve", remoteMessage, refresh));
-        Add(result, Card("私有网址", remoteAddress, openRemote));
-        Add(result, Card("HTTPS 转发", "已获授权的 tailnet 设备可以访问监控。", Buttons(enableRemote, disableRemote)));
-        Add(result, Card("IPv6 视频直连", networkDiagnostics));
-        Add(result, Section("安装与授权"));
+        var setup = new StackPanel();
+        Add(setup, Card("Tailscale Serve", "为已获授权的 tailnet 设备启用 HTTPS 转发。", Buttons(enableRemote, disableRemote, refresh)));
         var instructions = ActionButton("Tailscale 安装说明");
         instructions.Click += delegate { OpenTarget("https://tailscale.com/docs/install/windows"); };
         var help = ActionButton("HTTPS 配置帮助");
         help.Click += delegate { OpenTarget("https://tailscale.com/docs/features/tailscale-serve"); };
-        Add(result, Card("Tailscale 帮助", "新设备需登录 Tailscale，并按提示启用 HTTPS。", Buttons(instructions, help)));
+        Add(setup, Card("安装与授权", "观看设备也需要连接到获准访问的 tailnet。", Buttons(instructions, help)));
+        var tailscaleSettings = Disclosure("Tailscale 设置与帮助", setup);
+        remoteSetup.Click += delegate { tailscaleSettings.IsExpanded = true; tailscaleSettings.BringIntoView(); tailscaleSettings.Focus(); };
+        Add(result, tailscaleSettings);
         return result;
     }
 
@@ -522,16 +554,6 @@ internal sealed class MonitorDesktop : Window
         refresh.Click += async delegate { await RefreshStatus(true); };
         Add(result, Card("运行状态", diagnostics, refresh));
         Add(result, Card("最近成功的传感器读数", temperatureDiagnostics));
-        Add(result, Section("界面渲染"));
-        hardwareAcceleration.Requested += async delegate
-        {
-            if (forceSoftware) return;
-            bool enabled = hardwareAcceleration.IsChecked != true;
-            await RunAction("正在保存渲染设置…", enabled ? "已开启硬件加速设置。" : "已切换到软件渲染。",
-                delegate { DesktopServices.SaveHardwareAcceleration(enabled); },
-                delegate { ApplyHardwareAcceleration(enabled); });
-        };
-        Add(result, Card("硬件加速", graphics, hardwareAcceleration));
         var logs = ActionButton("打开运行日志目录");
         logs.Click += delegate {
             try { Directory.CreateDirectory(DesktopServices.StateDirectory); OpenTarget(DesktopServices.StateDirectory); }
@@ -642,7 +664,8 @@ internal sealed class MonitorDesktop : Window
                 statusReadFailed = false;
                 freshStatusRequired = false;
                 UpdateStatusControls();
-                if (page == 3) RefreshRemote();
+                if (page == (int)DesktopPage.Remote) RefreshRemote();
+                if (page == (int)DesktopPage.Remote || page == (int)DesktopPage.Devices) RefreshIpv6();
             }
         }
         catch (Exception)
@@ -691,7 +714,8 @@ internal sealed class MonitorDesktop : Window
                 : !fresh.Connected ? "请先登录 Tailscale"
                 : !fresh.CanInspect ? "已连接。读取 Serve 状态需要管理员权限。"
                 : String.IsNullOrEmpty(fresh.PrivateUrl) ? "已连接。尚无匹配的私有转发。" : "私有访问已启用";
-            remoteAddress.Text = String.IsNullOrEmpty(fresh.PrivateUrl) ? fresh.HostName : fresh.PrivateUrl;
+            if (!String.IsNullOrEmpty(fresh.PrivateUrl)) remoteMessage.Text = fresh.PrivateUrl + Environment.NewLine + "私有访问已启用";
+            SyncRemoteFallback(fresh);
             UpdateStatusControls();
         }
         catch (Exception)
@@ -702,7 +726,6 @@ internal sealed class MonitorDesktop : Window
                 remotePort = targetPort;
                 remoteRead = DateTime.UtcNow;
                 remoteMessage.Text = "无法读取 Tailscale 状态";
-                remoteAddress.Text = "—";
                 UpdateStatusControls();
             }
         }
@@ -711,7 +734,7 @@ internal sealed class MonitorDesktop : Window
             checkingRemote = false;
             bool repeat = remoteRefreshRequested;
             remoteRefreshRequested = false;
-            if (!closed && (repeat || (page == 3 && RemoteTargetPort != targetPort)))
+            if (!closed && (repeat || (page == (int)DesktopPage.Remote && RemoteTargetPort != targetPort)))
                 RefreshRemote(repeat);
         }
     }
@@ -744,20 +767,16 @@ internal sealed class MonitorDesktop : Window
         bool activeRemote = currentRemote && !String.IsNullOrEmpty(remote.PrivateUrl);
         enableRemote.IsEnabled = canManage && running && currentRemote && remote.Connected && !activeRemote;
         disableRemote.IsEnabled = canManage && running && (activeRemote || (currentRemote && remote.Connected && !remote.CanInspect));
-        openRemote.IsEnabled = running && activeRemote;
+        enableRemote.Visibility = activeRemote ? Visibility.Collapsed : Visibility.Visible;
+        disableRemote.Visibility = activeRemote || (currentRemote && remote.Connected && !remote.CanInspect) ? Visibility.Visible : Visibility.Collapsed;
+        openRemote.IsEnabled = copyRemote.IsEnabled = running && activeRemote;
+        openRemote.Visibility = copyRemote.Visibility = activeRemote ? Visibility.Visible : Visibility.Collapsed;
+        remoteSetup.Visibility = activeRemote ? Visibility.Collapsed : Visibility.Visible;
         bool portChanged = running && status.ActivePort != status.DesiredPort;
         reloadDescription.Text = portChanged ? "当前端口 " + status.ActivePort + " · 已保存 " + status.DesiredPort
             + "。应用后请核对 Tailscale 转发。"
             : running && health != null && !String.Equals(health.Revision, savedRevision, StringComparison.Ordinal)
             ? "有设置待生效。重启监控后将检查新采样。" : "重启监控以应用已保存的采集和功耗设置。";
-        string direct = DescribeDirectStatus(health);
-        var viewer = health == null ? null : health.ViewerRoute;
-        string viewerText = viewer == null ? "暂无观看端连接结果" : (viewer.Route == "ipv6" ? "观看端 IPv6 直连成功"
-            : viewer.Reason == "direct_failed" ? "观看端直连失败，已回退。可核对观看端网络、入站规则和 DNS。"
-            : viewer.Reason == "no_grant" ? "观看端使用私有通道，未获得直连授权" : "观看端使用私有通道")
-            + " · " + FormatStamp(viewer.At);
-        networkDiagnostics.Text = direct + Environment.NewLine + viewerText
-            + (portChanged ? Environment.NewLine + "Serve 当前检查端口 " + status.ActivePort + "，应用后应转发至 " + status.DesiredPort : "");
         if (status != null)
         {
             if (!xiaomiStatus.Text.StartsWith("已连接「", StringComparison.Ordinal))
@@ -870,18 +889,20 @@ internal sealed class MonitorDesktop : Window
         return label;
     }
 
+    private static Expander Disclosure(string header, FrameworkElement body)
+    {
+        return new Expander { Header = header, Content = body, Margin = new Thickness(0, 3, 0, 12) };
+    }
+
     private static Border Card(string heading, TextBlock detail, FrameworkElement action = null)
     {
-        var layout = new Grid();
-        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(55, GridUnitType.Star) });
-        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(45, GridUnitType.Star) });
         var summary = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         var name = Text(heading, 15, Ink, true);
+        name.TextWrapping = TextWrapping.Wrap;
         name.Margin = new Thickness(0, 0, 0, 5);
         detail.TextWrapping = TextWrapping.Wrap;
         summary.Children.Add(name);
         summary.Children.Add(detail);
-        layout.Children.Add(summary);
 
         if (action != null)
         {
@@ -892,15 +913,13 @@ internal sealed class MonitorDesktop : Window
             var combo = action as ComboBox;
             if (combo != null) AutomationProperties.SetName(combo, heading);
             action.VerticalAlignment = VerticalAlignment.Center;
-            action.HorizontalAlignment = action is SettingField ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
-            action.Margin = new Thickness(15, 0, 0, 0);
-            Place(layout, action, 1, 0);
+            action.HorizontalAlignment = action is Button || action is WrapPanel || action is SettingSwitch || action is NumberField
+                ? HorizontalAlignment.Right : HorizontalAlignment.Stretch;
         }
-        else Grid.SetColumnSpan(summary, 2);
 
         return new Border
         {
-            Child = layout, MinHeight = 77, CornerRadius = new CornerRadius(8),
+            Child = new SettingRow(summary, action), MinHeight = 70, CornerRadius = new CornerRadius(8),
             Background = DesktopAppearance.Card, BorderBrush = DesktopAppearance.Edge, BorderThickness = new Thickness(1),
             Padding = new Thickness(18, 13, 18, 13), Margin = new Thickness(0, 0, 0, 9)
         };
@@ -919,7 +938,7 @@ internal sealed class MonitorDesktop : Window
 
     private Grid DirectoryPicker(SettingField field, string label)
     {
-        var line = new Grid { MinWidth = 151 };
+        var line = new Grid();
         line.ColumnDefinitions.Add(new ColumnDefinition());
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         field.SetAccessibleName(label);
@@ -966,7 +985,7 @@ internal sealed class MonitorDesktop : Window
 
     private static ComboBox SelectBox(params string[] choices)
     {
-        return new ComboBox { ItemsSource = choices, Width = 186 };
+        return new ComboBox { ItemsSource = choices, MinWidth = 96 };
     }
 }
 

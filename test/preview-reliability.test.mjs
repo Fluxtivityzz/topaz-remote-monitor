@@ -167,7 +167,7 @@ test('touch preview sessions use a lower bandwidth H.264 profile without changin
   }
 });
 
-test('audio conversion is cancelled when the last viewer disconnects and releases the slot', async t => {
+test('a cold audio HEAD shares preparation and disconnecting the last viewer cancels it', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'topaz-preview-test-'));
   t.after(() => rmSync(folder, { recursive: true }));
   const input = join(folder, 'source.mov');
@@ -183,8 +183,7 @@ test('audio conversion is cancelled when the last viewer disconnects and release
   syncBuiltinESMExports();
   try {
     const respond = videoPreview(id => ({ input, durationMs: 8000, inputAudio: true, sourceOffset: id === 'other' ? 4 : 0 }));
-    const req = { method: 'GET', headers: {} };
-    const start = (id, res) => respond(req, new URL('http://localhost/api/preview/audio?job=' + id), res);
+    const start = (id, res, method = 'GET') => respond({ method, headers: {} }, new URL('http://localhost/api/preview/audio?job=' + id), res);
     function response() {
       return Object.assign(new EventEmitter(), {
         destroyed: false,
@@ -194,7 +193,7 @@ test('audio conversion is cancelled when the last viewer disconnects and release
       });
     }
     const first = response(), shared = response(), next = response();
-    const waitFirst = start('shared', first), waitShared = start('shared', shared);
+    const waitFirst = start('shared', first, 'HEAD'), waitShared = start('shared', shared);
     assert.equal(conversions.length, 1);
     first.disconnect();
     assert.equal(conversions[0].cancelled, false);
@@ -215,6 +214,85 @@ test('audio conversion is cancelled when the last viewer disconnects and release
     if (previousPath === undefined) delete process.env.TOPAZ_PREVIEW_FFMPEG;
     else process.env.TOPAZ_PREVIEW_FFMPEG = previousPath;
   }
+});
+
+test('iOS can arm original audio from the tap before the video lanes are ready', async () => {
+  const code = readFileSync(new URL('../video-preview.js', import.meta.url), 'utf8');
+  const audioCode = code.slice(code.indexOf('function audioFollowsVideo'), code.indexOf('function failAudio'));
+  const view = { wantsAudio: true, wantsPlay: false };
+  const videos = [{ paused: true }, { paused: true }];
+  let insideTap = false, unlocked = false, failures = 0;
+  const sourceAudio = {
+    paused: true, muted: false, duration: 8, currentTime: 0, readyState: 1,
+    hasAttribute: attribute => attribute === 'src',
+    play() {
+      unlocked ||= insideTap;
+      if (!unlocked) return Promise.reject(Object.assign(new Error('Tap required'), { name: 'NotAllowedError' }));
+      this.paused = false;
+      return Promise.resolve();
+    },
+    pause() { this.paused = true; },
+  };
+  const context = { view, videos, sourceAudio, appleMobile: true, position: () => 1, outputTime: () => 2,
+    failAudio: () => { failures++; } };
+  const syncAudio = runInNewContext(audioCode + '\nsyncAudio', context);
+  syncAudio(view);
+  assert.equal(sourceAudio.paused, true);
+  insideTap = true;
+  syncAudio(view, true);
+  insideTap = false;
+  assert.equal(sourceAudio.muted, true);
+  await new Promise(setImmediate);
+  assert.equal(sourceAudio.paused, true);
+  assert.equal(failures, 0);
+  view.wantsPlay = true;
+  for (const video of videos) video.paused = false;
+  syncAudio(view);
+  await new Promise(setImmediate);
+  assert.equal(sourceAudio.paused, false);
+  assert.equal(sourceAudio.muted, false);
+  assert.equal(sourceAudio.currentTime, 2);
+  assert.equal(failures, 0);
+});
+
+test('iOS original playback tolerates brief decoder waits only when both lanes are buffered', () => {
+  const code = readFileSync(new URL('../video-preview.js', import.meta.url), 'utf8');
+  const waitCode = code.slice(code.indexOf('function allowDecodeWait'), code.indexOf('function bufferTogether'));
+  const videos = [{ currentTime: 1, end: 8 }, { currentTime: 1, end: 8 }];
+  let now = 100;
+  const check = runInNewContext(waitCode + '\nallowDecodeWait', { appleMobile: true, videos,
+    bufferedAt: video => video.end, performance: { now: () => now } });
+  const view = {};
+  assert.equal(check(view), true);
+  now = 375;
+  assert.equal(check(view), true);
+  now = 385;
+  assert.equal(check(view), false);
+  videos[0].end = 1.05;
+  assert.equal(check({}), false);
+  videos[0].end = 8;
+  assert.equal(check({ smooth: true }), false);
+});
+
+test('iOS playback corrects sustained drift on the source without jumping the output timeline', () => {
+  const code = readFileSync(new URL('../video-preview.js', import.meta.url), 'utf8');
+  const correction = code.slice(code.indexOf('function correctMobileSource'), code.indexOf('function bufferTogether'));
+  const source = { currentTime: 3, playbackRate: 1 };
+  let queued = 0;
+  const correct = runInNewContext(correction + '\ncorrectMobileSource', { source, outputTime: () => 5,
+    sourceClockOffset: () => -.75, queueFrame: () => { queued++; } });
+  const view = {};
+  assert.equal(correct(view, -.15, 10), false);
+  assert.equal(source.currentTime, 3);
+  assert(source.playbackRate > 1);
+  assert.equal(correct(view, -.5, 100), false);
+  assert.equal(correct(view, -.5, 625), false);
+  assert.equal(correct(view, -.5, 675), true);
+  assert.equal(source.currentTime, 5.75);
+  assert.equal(queued, 1);
+  assert.equal(correct(view, -.5, 800), false);
+  assert.equal(correct(view, -.5, 1500), false);
+  assert.equal(queued, 1);
 });
 
 test('an absent startup certificate still registers retry and exposes the configured origin', t => {

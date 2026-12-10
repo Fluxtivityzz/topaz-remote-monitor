@@ -232,7 +232,6 @@ export function videoPreview(findJob) {
         sourceHasAudio(job, input) === false) return res.writeHead(404).end();
     const key = JSON.stringify([input.revision, input.stat.size, input.stat.mtimeMs, offset, duration]);
     let entry = audioFiles.get(key);
-    if (req.method === 'HEAD' && (!entry || entry === audioWorking)) return res.writeHead(404).end();
     if (!entry) {
       if (audioWorking) return res.writeHead(503, { 'Retry-After': '1' }).end();
       ffmpeg ??= findFfmpeg();
@@ -413,7 +412,7 @@ export function videoPreview(findJob) {
     return { supported: true, spans: [] };
   }
 
-  return async function respond(req, url, res) {
+  async function respond(req, url, res) {
     const id = url.searchParams.get('job');
     if (url.pathname === '/api/preview/audio') return sendSourceAudio(req, res, id);
     if (url.pathname === '/api/preview/smooth') return smooth.segment(req, res, url);
@@ -470,7 +469,9 @@ export function videoPreview(findJob) {
     const size = raw === null ? maxSize : Number(raw);
     if (size > maxSize) return res.writeHead(404).end();
     return sendMedia(req, res, item, size);
-  };
+  }
+  respond.closeDevice = smooth.closeDevice;
+  return respond;
 }
 
 function timeSpan(groups, from, through, at, size) {

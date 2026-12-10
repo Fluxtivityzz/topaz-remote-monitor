@@ -376,12 +376,18 @@ async function getJson(path, signal = AbortSignal.timeout(6000)) {
 async function refreshLive() {
   if (document.hidden || liveRequest) return;
   liveRequest = true;
+  const remotePage = document.documentElement.dataset.remoteRole;
   try {
-    displayStatus(await getJson('/api/status'));
-  } catch {
+    displayStatus(await getJson('/api/status', remotePage ? AbortSignal.timeout(6500) : undefined));
+    if (remotePage) document.dispatchEvent(new CustomEvent('topaz-remote-connection', { detail: true }));
+  } catch (error) {
     const connection = $('#connection');
     connection.className = 'connection offline';
     connection.lastElementChild.textContent = '连接中断';
+    if (remotePage) {
+      if (error.status === 401) document.dispatchEvent(new Event('topaz-remote-session-required'));
+      document.dispatchEvent(new CustomEvent('topaz-remote-connection', { detail: false }));
+    }
   } finally {
     liveRequest = false;
   }

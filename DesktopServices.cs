@@ -25,6 +25,7 @@ internal sealed class MonitorSettings
     public string HomeAssistantUrl { get; set; }
     public string HomeAssistantEntity { get; set; }
     public string CollectorRevision { get; set; }
+    public string RemotePreference { get; set; }
 
     public MonitorSettings()
     {
@@ -141,6 +142,13 @@ internal static class DesktopServices
     {
         var settings = ReadSettings();
         settings.HardwareAcceleration = enabled;
+        WriteSettings(settings);
+    }
+
+    internal static void SaveRemotePreference(string value)
+    {
+        var settings = ReadSettings();
+        settings.RemotePreference = value;
         WriteSettings(settings);
     }
 

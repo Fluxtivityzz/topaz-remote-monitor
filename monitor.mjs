@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ExportLog, publicJob } from './topaz-log.mjs';
 import { videoPreview } from './video-preview.mjs';
 import { directVideo } from './preview-direct.mjs';
+import { remoteAccess } from './remote-access.mjs';
 import { xiaomiPlugReader } from './xiaomi-plug.mjs';
 import { readMonitorSettings } from './monitor-settings.mjs';
 import { windowsCredentialReader } from './windows-credentials.mjs';
@@ -1008,8 +1009,6 @@ const assets = new Map([
   ['/preview-difference.js', ['preview-difference.js', 'text/javascript; charset=utf-8']],
 ].map(([path, [file, type]]) => [path, [readFileSync(join(root, file)), type]]));
 
-let mediaDirect;
-let connectSources = "'self'";
 let viewerRoute = null;
 
 function collectorHealth(now) {
@@ -1024,7 +1023,7 @@ function collectorHealth(now) {
     LastScan: lastScan, LogReadable: !logError && now - lastScan < 10_000,
     SampleFresh: Boolean(hardware && now - hardware.time < 2 * sampleMs + 5000),
     ActiveJobs: currentJobs(now).length, LastFrameAt: Math.max(0, ...currentJobs(now).map(job => job.frameAdvancedAt ?? 0)) || null,
-    Sensors: checks, Direct: mediaDirect?.status() ?? null, ViewerRoute: viewerRoute,
+    Sensors: checks, Direct: remote.legacyStatus(), ViewerRoute: viewerRoute,
   };
 }
 
@@ -1038,12 +1037,13 @@ function recordViewerRoute(req, res, url) {
   return res.writeHead(204).end();
 }
 
-const server = createServer({ requestTimeout: 30_000 }, async (req, res) => {
+async function dashboardRequest(req, res, url, publicAccess = false) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  const legacyOrigin = !publicAccess && remote.legacyOrigin;
+  const connectSources = legacyOrigin ? "'self' " + legacyOrigin : "'self'";
   res.setHeader('Content-Security-Policy', `default-src 'self'; connect-src ${connectSources}; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
   try {
-    const url = new URL(req.url, 'http://localhost');
     if (['GET', 'HEAD', 'POST'].includes(req.method) && url.pathname === '/api/preview/bookmarks') return await bookmarksResponse(req, res, url);
     if (req.method === 'POST' && url.pathname === '/api/exports/visibility') return await changeExport(req, res, url);
     if (req.method === 'POST' && url.pathname === '/api/preview/route') return recordViewerRoute(req, res, url);
@@ -1071,7 +1071,7 @@ const server = createServer({ requestTimeout: 30_000 }, async (req, res) => {
         return;
       }
     } else if (url.pathname === '/api/preview/access') {
-      const grant = mediaDirect?.grant?.(url.searchParams.get('job'));
+      const grant = remote.grant(url.searchParams.get('job'));
       if (!grant) return res.writeHead(404).end();
       body = JSON.stringify(grant);
     } else if (['/api/preview', '/api/preview/media', '/api/preview/frames', '/api/preview/buffer', '/api/preview/details', '/api/preview/smooth', '/api/preview/audio'].includes(url.pathname)) {
@@ -1090,6 +1090,18 @@ const server = createServer({ requestTimeout: 30_000 }, async (req, res) => {
     if (res.headersSent) res.destroy();
     else res.writeHead(500, { 'Content-Type': 'application/json' }).end('{"error":"server_error"}');
   }
+}
+
+const remote = remoteAccess({ root, dataDir, db, port, assets, dashboard: dashboardRequest,
+  legacy: () => directVideo(dataDir, respondPreview, id => Boolean(viewableJob(id))),
+  onRevoke: id => respondPreview.closeDevice(id),
+});
+const server = createServer({ requestTimeout: 30_000 }, (req, res) => {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return res.writeHead(400).end(); }
+  if (url.pathname === '/api/desktop-remote') return remote.admin(req, res);
+  return dashboardRequest(req, res, url);
 });
 
 server.on('error', error => {
@@ -1097,8 +1109,7 @@ server.on('error', error => {
   process.exitCode = 1;
 });
 server.listen(port, '127.0.0.1', () => {
-  mediaDirect = directVideo(dataDir, respondPreview, id => Boolean(viewableJob(id)));
-  if (mediaDirect?.origin) connectSources += ' ' + mediaDirect.origin;
+  void remote.start();
   console.log(`Topaz Monitor: http://127.0.0.1:${server.address().port}`);
   scanLogs();
   prune();

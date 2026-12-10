@@ -5,6 +5,59 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 
+internal sealed class SettingRow : Panel
+{
+    private const double StackBelow = 420;
+    private const double Gap = 16;
+    private readonly FrameworkElement summary, action;
+
+    internal SettingRow(FrameworkElement summary, FrameworkElement action)
+    {
+        this.summary = summary;
+        this.action = action;
+        Children.Add(summary);
+        if (action != null) Children.Add(action);
+    }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        double width = Double.IsInfinity(availableSize.Width) ? 690 : availableSize.Width;
+        if (action == null)
+        {
+            summary.Measure(new Size(width, Double.PositiveInfinity));
+            return summary.DesiredSize;
+        }
+        bool stacked = width < StackBelow;
+        double actionWidth = stacked ? width : Math.Min(380, width * .46);
+        action.Measure(new Size(actionWidth, Double.PositiveInfinity));
+        summary.Measure(new Size(stacked ? width : Math.Max(0, width - actionWidth - Gap), Double.PositiveInfinity));
+        return new Size(width, stacked ? summary.DesiredSize.Height + 12 + action.DesiredSize.Height
+            : Math.Max(summary.DesiredSize.Height, action.DesiredSize.Height));
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        if (action == null)
+        {
+            summary.Arrange(new Rect(finalSize));
+            return finalSize;
+        }
+        if (finalSize.Width < StackBelow)
+        {
+            double height = summary.DesiredSize.Height;
+            summary.Arrange(new Rect(0, 0, finalSize.Width, height));
+            action.Arrange(new Rect(0, height + 12, finalSize.Width, action.DesiredSize.Height));
+        }
+        else
+        {
+            double width = Math.Min(380, finalSize.Width * .46);
+            summary.Arrange(new Rect(0, 0, Math.Max(0, finalSize.Width - width - Gap), finalSize.Height));
+            action.Arrange(new Rect(finalSize.Width - width, 0, width, finalSize.Height));
+        }
+        return finalSize;
+    }
+}
+
 internal sealed class SettingField : Grid
 {
     private readonly TextBox text;
@@ -13,8 +66,7 @@ internal sealed class SettingField : Grid
 
     internal SettingField(string hint, bool secret = false)
     {
-        MinWidth = 82;
-        MaxWidth = 320;
+        MinWidth = 64;
         if (secret)
         {
             password = new PasswordBox();
@@ -24,7 +76,11 @@ internal sealed class SettingField : Grid
         else
         {
             text = new TextBox();
-            text.TextChanged += delegate { UpdatePlaceholder(); };
+            text.TextChanged += delegate
+            {
+                text.ToolTip = text.Text.Length > 22 ? text.Text : null;
+                UpdatePlaceholder();
+            };
             Children.Add(text);
         }
         placeholder = new TextBlock

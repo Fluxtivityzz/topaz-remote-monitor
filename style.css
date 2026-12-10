@@ -522,3 +522,6 @@ td { border-top: 1px solid var(--line); font-size: .875rem; white-space: nowrap;
   .export-row-controls { justify-content: flex-start; }
   .export-row-controls .export-more { margin-inline-start: auto; min-width: 44px; }
 }
+.remote-fallback-notice { margin: 0 0 16px; border: 1px solid #614b36; padding: 10px 14px; border-radius: 10px; color: #f4c998; background: #221e1d; }
+.remote-fallback-notice a { color: inherit; margin-inline-start: .4em; }
+html[data-remote-role="view"] [data-export-menu] { display: none; }

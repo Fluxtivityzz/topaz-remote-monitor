@@ -14,6 +14,7 @@
       <div class="identity"><span class="mark" aria-hidden="true"></span><h1>Topaz Monitor</h1></div>
       <div class="connection" id="connection" role="status"><i aria-hidden="true"></i><span>连接中</span></div>
     </header>
+    <p id="remote-fallback-notice" class="remote-fallback-notice" hidden>IPv6 连接中断。<a id="remote-fallback-home">打开 Tailscale 备用入口</a></p>
 
     <div class="dashboard">
       <section class="panel render-panel" aria-labelledby="render-title">
@@ -237,6 +238,7 @@
     <div class="video-rail-tools">
       <div class="video-rail-legend" aria-label="时间轴分层"><span>处理帧</span><span>可播放</span><span>已缓冲</span></div>
       <div class="video-secondary-actions">
+        <button id="video-use-fallback" class="text-action" type="button" hidden>用 Tailscale 继续</button>
         <button id="video-share" type="button" class="text-action" disabled>复制定位链接</button>
         <button id="video-bookmark" type="button" class="text-action" title="添加书签［M］" aria-expanded="false" aria-controls="video-bookmarks" disabled>书签</button>
       </div>

@@ -24,6 +24,7 @@ export function previewBookmarks(dialog, formatTime, seekTo, pause) {
   const note = dialog.querySelector('#video-bookmark-note');
   const form = dialog.querySelector('#video-bookmark-form');
   const saveButton = form.querySelector('button');
+  const readOnly = document.documentElement.dataset.remoteRole === 'view';
   const notice = dialog.querySelector('#video-bookmark-notice');
   const list = dialog.querySelector('#video-bookmark-list');
   const marksOnRail = dialog.querySelector('#video-bookmark-marks');
@@ -44,7 +45,9 @@ export function previewBookmarks(dialog, formatTime, seekTo, pause) {
   }
 
   function render() {
-    const key = JSON.stringify([duration, marks.map(mark => [mark.time, mark.note, mark.time <= available])]);
+    const sharedReadOnly = shared.checked && readOnly;
+    form.hidden = sharedReadOnly;
+    const key = JSON.stringify([duration, sharedReadOnly, marks.map(mark => [mark.time, mark.note, mark.time <= available])]);
     if (key === signature) return;
     signature = key;
     marksOnRail.replaceChildren(...marks.filter(mark => duration && mark.time <= duration).map(mark => {
@@ -70,7 +73,8 @@ export function previewBookmarks(dialog, formatTime, seekTo, pause) {
         save();
         note.focus();
       });
-      item.append(jump, remove);
+      item.append(jump);
+      if (!sharedReadOnly) item.append(remove);
       return item;
     }));
   }
@@ -129,7 +133,7 @@ export function previewBookmarks(dialog, formatTime, seekTo, pause) {
   });
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (toggle.disabled) return;
+    if (toggle.disabled || shared.checked && readOnly) return;
     const time = Math.min(available, current);
     const existing = marks.find(mark => Math.abs(mark.time - time) < .04);
     const text = note.value.trim();

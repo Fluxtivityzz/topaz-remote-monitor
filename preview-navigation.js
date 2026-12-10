@@ -33,9 +33,9 @@ export function savePosition(job, position = null) {
   } catch { /* Playback works when browser storage is disabled. */ }
 }
 
-export function comparisonLink(origin, job, time) {
+export function comparisonLink(origin, job, time, paired = false) {
   const url = new URL('/', origin);
-  if (url.protocol !== 'https:' || !url.hostname.endsWith('.ts.net') ||
+  if (url.protocol !== 'https:' || (!paired && !url.hostname.endsWith('.ts.net')) ||
       !job || job.length > 256 || !Number.isFinite(time) || time < 0 || time >= 1e8) return null;
   url.hash = 'compare?' + new URLSearchParams({ job, at: time.toFixed(6) });
   return url.href;

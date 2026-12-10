@@ -6,6 +6,16 @@ import { comparisonLink, resumePosition, savePosition } from './preview-navigati
 
 const dialog = document.querySelector('#video-compare');
 const get = selector => dialog.querySelector(selector);
+const remoteRole = document.documentElement.dataset.remoteRole;
+const fallbackOrigin = document.documentElement.dataset.remoteFallback;
+const fallback = get('#video-use-fallback');
+document.addEventListener('topaz-remote-connection', event => { fallback.hidden = !fallbackOrigin || event.detail; });
+fallback.addEventListener('click', () => {
+  if (!view || !fallbackOrigin) return;
+  const time = Math.max(0, Math.min(position(view), playable(view)));
+  const link = comparisonLink(fallbackOrigin, view.id, time);
+  if (link) location.assign(link);
+});
 const viewport = get('.video-viewport');
 const stage = get('#video-stage');
 const source = get('#video-source');
@@ -156,7 +166,8 @@ function displayNetwork(v, current) {
   const download = v.stats?.receiving && useCache ? `下载 ${(v.stats.mbps / 8).toFixed(1)} MB/s`
     : v.stats?.requesting && useCache ? '等待视频数据' : '';
   const routeId = useCache ? v.stats?.route : 'private';
-  const route = routeId === 'ipv6' ? 'IPv6 直连' : routeId === 'private' && location.hostname.endsWith('.ts.net') ? 'Tailscale' : '';
+  const route = remoteRole || routeId === 'ipv6' ? 'IPv6 直连'
+    : routeId === 'private' && location.hostname.endsWith('.ts.net') ? 'Tailscale' : '';
   const reading = available > 0 ? [route, download, `前方已缓冲 ${seconds.toFixed(1)} 秒`].filter(Boolean).join(' · ') : '';
   if (network.textContent !== reading) network.textContent = reading;
 }
@@ -185,7 +196,7 @@ function syncControls(v) {
     (index >= 0 && window.first + index >= window.total - 1 && window.available >= available - .001);
   const audioMissing = v.info.sourceAudio === false;
   const audioMessage = audioMissing ? '原片无音轨' : v.audioError ? '原片声音暂不可用，可点声音按钮重试'
-    : v.wantsAudio && sourceAudio.readyState < 1 ? '正在准备原片声音…' : '';
+    : v.wantsAudio && !v.nativeAudio && sourceAudio.readyState < 1 ? '正在准备原片声音…' : '';
   audio.disabled = play.disabled || audioMissing;
   audioNote.hidden = !audioMessage;
   if (audioNote.textContent !== audioMessage) audioNote.textContent = audioMessage;
@@ -341,6 +352,8 @@ function pauseBoth(v = view) {
     });
     v.presented = null;
     v.frameSkewSince = null;
+    v.decodeWaitSince = null;
+    v.mobileSourceSeek = null;
     v.lastSync = -Infinity;
   }
   source.pause();
@@ -349,19 +362,44 @@ function pauseBoth(v = view) {
   if (source.playbackRate !== 1) source.playbackRate = 1;
 }
 
-function syncAudio(v) {
-  if (!v.wantsAudio || !v.wantsPlay || v.pending || v.buffering || v.mediaError || v.audioError ||
-      videos.some(video => video.paused || video.seeking) || !sourceAudio.hasAttribute('src')) return;
-  const at = outputTime(v);
+function audioFollowsVideo(v) {
+  return v.wantsPlay && !v.pending && !v.buffering && !v.mediaError &&
+    videos.every(video => !video.paused && !video.seeking);
+}
+
+function prepareSeparateAudio(v) {
+  v.nativeAudio = false;
+  source.muted = true;
+  if (!sourceAudio.hasAttribute('src') || v.audioError) {
+    v.audioError = false;
+    sourceAudio.preload = 'auto';
+    sourceAudio.src = '/api/preview/audio?' + new URLSearchParams({ job: v.id });
+  }
+}
+
+function syncAudio(v, gesture = false) {
+  if (!v.wantsAudio || v.nativeAudio || v.audioError || !sourceAudio.hasAttribute('src')) return;
+  const follows = audioFollowsVideo(v);
+  if (!follows && !gesture) return;
+  const at = follows ? outputTime(v) : position(v);
   if (at >= sourceAudio.duration) return;
-  if (sourceAudio.readyState >= 1 && !sourceAudio.seeking && (sourceAudio.paused || sourceAudio.ended || Math.abs(sourceAudio.currentTime - at) > .09)) {
+  const tolerance = appleMobile ? .19 : .09;
+  if (sourceAudio.readyState >= 1 && !sourceAudio.seeking &&
+      (sourceAudio.paused || sourceAudio.ended || Math.abs(sourceAudio.currentTime - at) > tolerance)) {
     sourceAudio.currentTime = at;
   }
+  // iOS may require the first play call on this element in the tap handler.
+  sourceAudio.muted = !follows;
   if (!sourceAudio.paused || v.audioStarting) return;
-  v.audioStarting = true;
-  sourceAudio.play().catch(error => {
-    if (view === v && v.wantsAudio && error.name !== 'AbortError') failAudio(v);
-  }).finally(() => { v.audioStarting = false; });
+  const attempt = sourceAudio.play();
+  v.audioStarting = attempt;
+  attempt.then(() => {
+    if (view !== v || v.audioStarting !== attempt) return;
+    if (!v.wantsAudio || !audioFollowsVideo(v)) sourceAudio.pause();
+    else sourceAudio.muted = false;
+  }).catch(error => {
+    if (view === v && v.wantsAudio && v.audioStarting === attempt && error.name !== 'AbortError') failAudio(v);
+  }).finally(() => { if (v.audioStarting === attempt) v.audioStarting = null; });
 }
 
 function failAudio(v) {
@@ -696,6 +734,7 @@ function setQuality(v, enabled) {
   if (enabled) {
     v.cache.prioritize(time, true);
     v.smooth = smoothPlayer(v.id, videos, v.cache);
+    if (v.nativeAudio) prepareSeparateAudio(v);
   } else {
     v.smooth.close();
     v.smooth = null;
@@ -704,6 +743,7 @@ function setQuality(v, enabled) {
   smooth.setAttribute('aria-pressed', String(enabled));
   syncControls(v);
   loadAt(v, time, true);
+  if (appleMobile && v.wantsAudio) syncAudio(v, true);
 }
 
 function cancelSteps(v) {
@@ -841,6 +881,40 @@ function canPlayTogether() {
   return videos.every(video => video.readyState >= 3 && !video.seeking);
 }
 
+function allowDecodeWait(v) {
+  if (!appleMobile || v.smooth || v.buffering || videos.some(video =>
+    video.paused || video.seeking || bufferedAt(video, video.currentTime, 0) < video.currentTime + .2)) return false;
+  const now = performance.now();
+  v.decodeWaitSince ??= now;
+  return now - v.decodeWaitSince < 280;
+}
+
+function waitForMobileSource(v) {
+  if (v.mobileSourceSeek == null) return false;
+  if ((source.seeking || source.readyState < 3) && performance.now() - v.mobileSourceSeek < 650) {
+    queueFrame(v);
+    return true;
+  }
+  v.mobileSourceSeek = null;
+  return false;
+}
+
+function correctMobileSource(v, drift, now) {
+  const difference = Math.abs(drift);
+  v.frameSkewSince = difference > .33 ? (v.frameSkewSince ?? now) : null;
+  if (v.frameSkewSince !== null && now - v.frameSkewSince >= 550 && now - (v.lastMobileSourceSeek ?? -Infinity) >= 1900) {
+    v.lastMobileSourceSeek = v.mobileSourceSeek = now;
+    v.frameSkewSince = null;
+    source.playbackRate = 1;
+    source.currentTime = Math.max(0, outputTime(v) - sourceClockOffset(v));
+    queueFrame(v);
+    return true;
+  }
+  const rate = difference > .05 ? Math.max(.88, Math.min(1.12, 1 - drift * .55)) : 1;
+  if (Math.abs(source.playbackRate - rate) > .012) source.playbackRate = rate;
+  return false;
+}
+
 function bufferTogether(v) {
   if (v.buffering) return;
   v.buffering = true;
@@ -877,12 +951,14 @@ function update(v) {
   syncControls(v);
   if (!v.wantsPlay || v.pending) return;
   if (output.ended || source.ended || outputTime(v) >= playbackEdge(v)) return finish(v);
-  if (!canPlayTogether()) return bufferTogether(v);
+  if (waitForMobileSource(v)) return;
+  if (!canPlayTogether()) return allowDecodeWait(v) ? queueFrame(v) : bufferTogether(v);
+  v.decodeWaitSince = null;
 
   if (v.buffering) {
     v.buffering = false;
     clearTimeout(v.originalTimer);
-    if (Math.abs(clockDrift(v)) > .018) return loadAt(v, outputTime(v));
+    if (Math.abs(clockDrift(v)) > (appleMobile && !v.smooth ? .15 : .018)) return loadAt(v, outputTime(v));
     setStatus(v.smooth ? '流畅预览 · 实验模式'
       : v.info.active ? '灰色部分尚未写入可播放画面' : '');
     syncControls(v);
@@ -913,7 +989,9 @@ function presentedDrift(v, now) {
 function watchFrames(v) {
   if (view !== v || !v.loaded || !v.wantsPlay || v.pending || v.buffering || v.mediaError) return;
   if (output.ended || source.ended || outputTime(v) >= playbackEdge(v)) return finish(v);
-  if (!canPlayTogether()) return bufferTogether(v);
+  if (waitForMobileSource(v)) return;
+  if (!canPlayTogether()) return allowDecodeWait(v) ? queueFrame(v) : bufferTogether(v);
+  v.decodeWaitSince = null;
   if (source.paused || output.paused) {
     if (!v.starting) {
       bufferTogether(v);
@@ -925,14 +1003,16 @@ function watchFrames(v) {
   if (now - v.lastSync >= 80) {
     v.lastSync = now;
     const drift = clockDrift(v);
-    const displayed = presentedDrift(v, now);
-    const frameTolerance = Math.max(.065, 1.5 / (v.info.fps || 24));
-    v.frameSkewSince = displayed !== null && Math.abs(displayed) > frameTolerance ? (v.frameSkewSince ?? now) : null;
-    if (Math.abs(drift) > .085 || (v.frameSkewSince !== null && now - v.frameSkewSince >= 160)) {
-      return loadAt(v, outputTime(v));
+    if (appleMobile && !v.smooth) {
+      if (correctMobileSource(v, drift, now)) return;
+    } else {
+      const displayed = presentedDrift(v, now);
+      const frameTolerance = Math.max(.065, 1.5 / (v.info.fps || 24));
+      v.frameSkewSince = displayed !== null && Math.abs(displayed) > frameTolerance ? (v.frameSkewSince ?? now) : null;
+      if (Math.abs(drift) > .085 || (v.frameSkewSince !== null && now - v.frameSkewSince >= 160)) return loadAt(v, outputTime(v));
+      const rate = Math.abs(drift) > .012 ? Math.max(.88, Math.min(1.12, 1 - drift * 3)) : 1;
+      if (Math.abs(source.playbackRate - rate) > .004) source.playbackRate = rate;
     }
-    const rate = Math.abs(drift) > .012 ? Math.max(.88, Math.min(1.12, 1 - drift * 3)) : 1;
-    if (Math.abs(source.playbackRate - rate) > .004) source.playbackRate = rate;
   }
   if (now - v.lastTick >= 250) {
     v.lastTick = now;
@@ -1126,6 +1206,7 @@ for (const video of videos) {
   video.addEventListener('waiting', () => {
     const v = view;
     if (!v?.wantsPlay || v.pending || v.mediaError || video.ended) return;
+    if (waitForMobileSource(v)) return;
     if (v.smooth) {
       const at = outputTime(v);
       if (at >= playable(v) - endTolerance) return finish(v);
@@ -1134,6 +1215,7 @@ for (const video of videos) {
       const next = Math.min(playable(v) - .001, at + .045);
       if (!v.smooth.has(next)) return loadAt(v, next);
     }
+    if (allowDecodeWait(v)) return queueFrame(v);
     bufferTogether(v);
     if (canPlayTogether()) update(v);
   });
@@ -1165,11 +1247,13 @@ play.addEventListener('click', () => {
   if (v.originalStalled) {
     v.wantsPlay = true;
     loadAt(v, v.originalStalled.at, true, true);
+    if (appleMobile) syncAudio(v, true);
     return;
   }
   if (!v.smooth && v.pending && !v.wantsPlay) {
     v.wantsPlay = true;
     primeOriginal(v, v.pending);
+    if (appleMobile) syncAudio(v, true);
     syncControls(v);
     return;
   }
@@ -1189,6 +1273,7 @@ play.addEventListener('click', () => {
     const at = position(v);
     loadAt(v, Math.min(playable(v) - .001, at + .045));
   } else update(v);
+  if (appleMobile && v.wantsPlay) syncAudio(v, true);
   syncControls(v);
 });
 
@@ -1210,24 +1295,38 @@ audio.addEventListener('click', () => {
   if (!v || audio.disabled) return;
   v.wantsAudio = !v.wantsAudio;
   if (v.wantsAudio) {
-    if (!sourceAudio.hasAttribute('src') || v.audioError) {
+    if (appleMobile && !v.smooth && source.audioTracks?.length && Array.from(source.audioTracks).some(track => track.enabled)) {
+      v.nativeAudio = true;
       v.audioError = false;
-      sourceAudio.preload = 'auto';
-      sourceAudio.src = '/api/preview/audio?' + new URLSearchParams({ job: v.id });
+      v.audioStarting = null;
+      sourceAudio.pause();
+      source.muted = false;
+      if (v.wantsPlay && !v.pending && !v.buffering) source.play().catch(() => {
+        if (view !== v || !v.nativeAudio || !v.wantsAudio) return;
+        prepareSeparateAudio(v);
+        syncAudio(v);
+      });
+    } else {
+      prepareSeparateAudio(v);
+      syncAudio(v, appleMobile);
     }
-    syncAudio(v);
-  } else sourceAudio.pause();
+  } else {
+    v.nativeAudio = false;
+    source.muted = true;
+    v.audioStarting = null;
+    sourceAudio.pause();
+  }
   syncControls(v);
 });
 sourceAudio.addEventListener('loadedmetadata', () => {
-  if (!view?.wantsAudio) return;
+  if (!view?.wantsAudio || view.nativeAudio) return;
   const at = Math.min(position(view), sourceAudio.duration);
   if (Number.isFinite(at) && at < sourceAudio.duration) sourceAudio.currentTime = at;
   syncAudio(view);
   syncControls(view);
 });
 sourceAudio.addEventListener('error', () => {
-  if (view?.wantsAudio && sourceAudio.hasAttribute('src')) failAudio(view);
+  if (view?.wantsAudio && !view.nativeAudio && sourceAudio.hasAttribute('src')) failAudio(view);
 });
 dialog.addEventListener('keydown', event => {
   if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest('#video-bookmark-form input')) return;
@@ -1261,6 +1360,7 @@ resume.addEventListener('click', () => {
   const edge = Math.max(0, playable(v) - .001);
   v.seekClamped = saved.time > edge;
   loadAt(v, Math.min(saved.time, edge));
+  if (appleMobile) syncAudio(v, true);
 });
 forget.addEventListener('click', () => {
   if (!view) return;
@@ -1273,10 +1373,10 @@ forget.addEventListener('click', () => {
 share.addEventListener('click', async () => {
   const v = view;
   if (!v || share.disabled) return;
-  const link = comparisonLink(location.origin, v.id, Math.max(0, Math.min(position(v), playable(v))));
+  const link = comparisonLink(location.origin, v.id, Math.max(0, Math.min(position(v), playable(v))), Boolean(remoteRole));
   shareNote.hidden = false;
   shareUrl.hidden = true;
-  if (!link) { shareNote.textContent = '请从 Tailscale 私有网页复制定位链接。'; return; }
+  if (!link) { shareNote.textContent = '请打开已授权的远程网页后复制定位链接。'; return; }
   try {
     await navigator.clipboard.writeText(link);
     if (view === v) shareNote.textContent = '已复制当前位置的私有链接';
