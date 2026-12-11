@@ -148,6 +148,20 @@
       <div class="section-head"><h3 id="export-check-title">成片验收</h3><button id="save-export-check" class="text-action" type="button">保存报告</button></div>
       <dl id="export-check-values" class="report-values"></dl>
     </section>
+    <section id="review-sheet" class="export-check review-sheet" aria-labelledby="review-heading" hidden>
+      <div class="section-head"><h3 id="review-heading">成片验收工作单</h3><button id="review-download" class="text-action" type="button">导出工作单</button></div>
+      <p id="review-status" class="detail" role="status"></p>
+      <ul id="review-items"></ul>
+      <form id="review-form" class="review-form">
+        <label>起点（秒）<input name="start" type="number" inputmode="decimal" min="0" step=".001" required></label>
+        <label>终点（秒）<input name="end" type="number" inputmode="decimal" min="0" step=".001" placeholder="选填"></label>
+        <label class="review-note">检查内容<input name="note" maxlength="240" required placeholder="例如 检查字幕边缘"></label>
+        <div class="review-form-actions"><button type="submit" class="text-action">添加检查项</button><button id="review-cancel" type="button" hidden>取消编辑</button></div>
+      </form>
+      <button id="review-bookmarks" type="button" class="text-action">从书签选取</button>
+      <div id="review-marks" hidden></div>
+      <input id="review-share" type="url" aria-label="私有对比链接" readonly hidden>
+    </section>
   </dialog>
   <div id="export-actions" class="panel export-actions" popover="auto"><button type="button" class="text-action"></button></div>
   <dialog id="video-compare" class="panel video-compare" aria-labelledby="video-compare-title">

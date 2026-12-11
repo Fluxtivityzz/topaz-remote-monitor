@@ -1,6 +1,7 @@
 const role = document.documentElement.dataset.remoteRole;
 const authErrors = {
   pairing_expired: '配对已过期。请在 Windows 客户端生成新二维码。',
+  device_name: '设备名称无效，请修改后重试。',
   pairing_used: '这张二维码已提交过申请。请在 Windows 客户端生成新二维码。',
   rate_limited: '请求过于频繁，请稍后重试。',
   test_expired: '测试链接已失效。请在 Windows 客户端重新生成。',
@@ -22,6 +23,7 @@ function deviceRecord(value, key = 'device') {
     const open = indexedDB.open('topaz-remote', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('identity');
     open.onerror = () => reject(open.error);
+    open.onblocked = () => reject(Error('请关闭正在使用此网站的其他标签页后重试。'));
     open.onsuccess = () => {
       const db = open.result;
       try {
@@ -92,7 +94,8 @@ function setupEntry() {
   const code = document.querySelector('#remote-code');
   const retry = document.querySelector('#remote-retry');
   const token = location.hash.slice(1);
-  retry.addEventListener('click', () => location.reload());
+  const reloadPage = () => location.reload();
+  retry.addEventListener('click', reloadPage);
 
   async function test() {
     title.textContent = '测试 IPv6 访问';
@@ -105,44 +108,110 @@ function setupEntry() {
     } catch (error) { message.textContent = error.status ? error.message : '未能完成 IPv6 验证。'; }
   }
 
-  function pair() {
+  async function pair() {
     title.textContent = '配对此浏览器';
     if (!/^[\w-]{32}$/.test(token)) { message.textContent = authErrors.pairing_expired; return; }
-    message.textContent = '填写设备名称，并在 Windows 客户端确认。';
-    form.hidden = false;
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      const submit = form.querySelector('button');
-      submit.disabled = true;
+    const submit = form.querySelector('button');
+    let pending;
+    let timer;
+    let busy = false;
+    let finished = false;
+    const displayCode = (hint = '请在 Windows 客户端核对并批准。') => {
+      form.hidden = true;
+      code.hidden = false;
+      code.textContent = pending.code;
+      const seconds = Math.max(0, Math.ceil((pending.expires - Date.now()) / 1000));
+      message.textContent = hint + ' 剩余 ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    };
+    function expired(hint) {
+      finished = true;
+      code.hidden = form.hidden = retry.hidden = true;
+      message.textContent = hint;
+      void deviceRecord(null, 'pending').catch(() => {});
+    }
+    async function check(nameValue) {
+      if (busy || finished) return;
+      busy = true;
+      submit.disabled = retry.disabled = true;
+      retry.hidden = true;
+      clearTimeout(timer);
       try {
-        const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-        const { x, y } = await crypto.subtle.exportKey('jwk', keys.publicKey);
-        const enrollment = await api('pair', { invite: token, name: name.value.trim(), x, y });
-        form.hidden = true;
-        code.hidden = false;
-        code.textContent = enrollment.code;
-        message.textContent = '请核对 Windows 客户端上的确认码，并批准此设备。';
-        const record = { id: enrollment.id, privateKey: keys.privateKey };
-        await deviceRecord({ ...record, expires: enrollment.expires }, 'pending');
-        let approved = false;
-        while (Date.now() < enrollment.expires && !approved) {
-          await new Promise(resolve => setTimeout(resolve, 3500));
-          try { ({ approved } = await api('pair-status', { id: enrollment.id, invite: token })); }
-          catch (error) { if (error.status && error.status !== 429) throw error; }
+        if (!pending?.id) {
+          if (!pending) {
+            const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+            const { x, y } = await crypto.subtle.exportKey('jwk', keys.publicKey);
+            pending = { invite: token, privateKey: keys.privateKey, x, y, name: nameValue };
+            // Persist before consuming a single-use invitation so a lost response can be retried.
+            await deviceRecord(pending, 'pending').catch(() => {
+              pending = null;
+              throw Error('浏览器无法保存配对记录。请允许此网站存储数据后重试。');
+            });
+          }
+          const enrollment = await api('pair', { invite: token, name: pending.name, x: pending.x, y: pending.y });
+          pending = { ...pending, ...enrollment };
+          await deviceRecord(pending, 'pending');
         }
-        if (!approved) throw Error(authErrors.pairing_expired);
-        await login(record);
-        await deviceRecord(record);
-        await deviceRecord(null, 'pending');
-        location.replace('/');
+        displayCode();
+        // First try to resume a successful approval whose final HTTP response was lost.
+        if (pending.approved) return await finish();
+        const { approved } = await api('pair-status', { id: pending.id, invite: token });
+        if (approved) {
+          pending.approved = true;
+          await deviceRecord(pending, 'pending');
+          return await finish();
+        }
+        retry.hidden = false;
+        timer = setTimeout(check, 3500);
       } catch (error) {
-        code.hidden = true;
-        message.textContent = error.message || '配对失败，请重新生成二维码。';
-        submit.disabled = false;
+        if ([409, 410].includes(error.status)) {
+          if (pending?.id) {
+            try { await finish(); return; }
+            catch (failure) { if (failure.status !== 401) { retry.hidden = false; displayCode(failure.message); return; } }
+          }
+          expired(error.message);
+        } else if (pending?.id) {
+          displayCode('连接暂时中断，正在重试。');
+          retry.hidden = false;
+          timer = setTimeout(check, error.status === 429 ? 8000 : 3500);
+        } else {
+          message.textContent = error.message || '配对申请未发送成功。';
+          retry.hidden = !pending;
+          if (error.status === 400) {
+            pending = null;
+            void deviceRecord(null, 'pending').catch(() => {});
+          }
+        }
+      } finally { busy = false; submit.disabled = retry.disabled = false; }
+    }
+    async function finish() {
+      const record = { id: pending.id, privateKey: pending.privateKey };
+      await login(record);
+      await deviceRecord(record);
+      await deviceRecord(null, 'pending');
+      finished = true;
+      location.replace('/');
+    }
+    retry.textContent = '重新检查';
+    retry.onclick = () => { void check(name.value.trim()); };
+    retry.removeEventListener('click', reloadPage);
+    form.addEventListener('submit', event => { event.preventDefault(); void check(name.value.trim()); });
+    try {
+      pending = await deviceRecord(undefined, 'pending');
+      if (pending?.invite === token) {
+        name.value = pending.name ?? '';
+        void check();
+        return;
       }
-    });
+      pending = null;
+      message.textContent = '填写设备名称，并在 Windows 客户端确认。';
+      form.hidden = false;
+    } catch {
+      message.textContent = '浏览器无法保存配对记录。请允许此网站存储数据后重试。';
+      retry.removeEventListener('click', reloadPage);
+      retry.onclick = reloadPage;
+      retry.hidden = false;
+    }
   }
-
   async function enter() {
     try {
       try { await login(await deviceRecord()); }
@@ -163,7 +232,7 @@ function setupEntry() {
     }
   }
   if (location.pathname === '/remote/test') void test();
-  else if (location.pathname === '/remote/pair') pair();
+  else if (location.pathname === '/remote/pair') void pair();
   else void enter();
 }
 

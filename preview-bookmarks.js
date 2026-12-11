@@ -17,6 +17,10 @@ function localMarks(entries, job) {
     .filter(mark => Number.isFinite(mark?.time) && mark.time >= 0 && typeof mark.note === 'string').slice(0, maxMarks);
 }
 
+export function localPreviewBookmarks(job) {
+  return localMarks(readEntries(), job);
+}
+
 export function previewBookmarks(dialog, formatTime, seekTo, pause) {
   const panel = dialog.querySelector('#video-bookmarks');
   const toggle = dialog.querySelector('#video-bookmark');

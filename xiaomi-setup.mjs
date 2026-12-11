@@ -1,60 +1,6 @@
-import { createSocket } from 'node:dgram';
-import { networkInterfaces } from 'node:os';
 import { createInterface } from 'node:readline';
-import { isLanAddress, XiaomiSetupError, xiaomiCloudClient } from './xiaomi-cloud.mjs';
-import { readXiaomiPlugPower } from './xiaomi-plug.mjs';
-
-function localBroadcasts() {
-  const broadcasts = new Set();
-  for (const addresses of Object.values(networkInterfaces())) {
-    for (const address of addresses) {
-      if (address.internal || address.family !== 'IPv4' || !isLanAddress(address.address)) continue;
-      const mask = address.netmask.split('.').map(Number);
-      const parts = address.address.split('.').map((part, index) => Number(part) | (255 ^ mask[index]));
-      if (parts.join('.') !== address.address) broadcasts.add(parts.join('.'));
-    }
-  }
-  return [...broadcasts];
-}
-
-// A local discovery response is only an address hint. The authenticated
-// read-only power request must succeed before this address can be saved.
-function discoverAddress(did, signal) {
-  if (!/^\d{1,10}$/.test(did) || Number(did) > 0xffffffff) return Promise.resolve(null);
-  const broadcasts = localBroadcasts();
-  if (!broadcasts.length || signal.aborted) return Promise.resolve(null);
-  const hello = Buffer.alloc(32, 0xff);
-  hello.writeUInt16BE(0x2131, 0);
-  hello.writeUInt16BE(32, 2);
-  return new Promise(resolve => {
-    const socket = createSocket('udp4');
-    let settled = false;
-    const timer = setTimeout(() => finish(null), 1800);
-    const abort = () => finish(null);
-    function finish(address) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      try { socket.close(); } catch { /* Discovery can be cancelled during bind. */ }
-      resolve(address);
-    }
-    signal.addEventListener('abort', abort, { once: true });
-    socket.on('error', () => finish(null));
-    socket.on('message', (packet, peer) => {
-      if (packet.length === 32 && packet.readUInt16BE(0) === 0x2131 && packet.readUInt16BE(2) === 32
-          && packet.readUInt32BE(8) === Number(did) && peer.port === 54321 && isLanAddress(peer.address))
-        finish(peer.address);
-    });
-    socket.bind(0, () => {
-      if (settled) return;
-      try {
-        socket.setBroadcast(true);
-        for (const destination of broadcasts) socket.send(hello, 54321, destination, () => {});
-      } catch { finish(null); }
-    });
-  });
-}
+import { XiaomiSetupError, xiaomiCloudClient } from './xiaomi-cloud.mjs';
+import { discoverAddress, readXiaomiPlugPower } from './xiaomi-plug.mjs';
 
 export async function verifyPlug(plug, signal, { read = readXiaomiPlugPower, discover = discoverAddress } = {}) {
   let address = plug.address;

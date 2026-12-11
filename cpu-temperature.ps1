@@ -3,6 +3,21 @@ $culture = [Globalization.CultureInfo]::InvariantCulture
 $source = $env:TOPAZ_CPU_SOURCE
 $sensorName = $env:TOPAZ_CPU_SENSOR
 function Read-CpuTemperature {
+if ($source -eq 'builtin' -or ($source -eq 'auto' -and -not $sensorName)) {
+    $probe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Topaz Remote Monitor CPU Temperature\reading.txt'
+    try {
+        $sample = [IO.File]::ReadAllText($probe)
+        if ($sample -match '^(\d{13}) (\d{1,3}\.\d)$') {
+            $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$Matches[1]
+            $celsius = [double]::Parse($Matches[2], $culture)
+            if ($age -ge 0 -and $age -lt 35000 -and $celsius -gt 0 -and $celsius -lt 130) {
+                $Matches[2] + ' builtin ' + $Matches[1]
+                return
+            }
+        }
+    } catch { }
+    if ($source -eq 'builtin') { return }
+}
 $labels = if ($sensorName) { @($sensorName) } else { @('CPU (Tctl/Tdie)', 'CPU (Tdie)', 'CPU Package') }
 $values = if ($source -notin 'libre', 'off') {
     Get-ItemProperty -LiteralPath 'HKCU:\Software\HWiNFO64\VSB' -ErrorAction SilentlyContinue

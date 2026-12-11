@@ -1,5 +1,6 @@
 import { openVideoComparison } from './video-preview.js';
-import { comparisonTarget } from './preview-navigation.js';
+import { comparisonLink, comparisonTarget } from './preview-navigation.js';
+import { localPreviewBookmarks } from './preview-bookmarks.js';
 
 const $ = selector => document.querySelector(selector);
 const calendarDate = new Intl.DateTimeFormat('en-US', {
@@ -36,6 +37,7 @@ let history = null;
 let historyRequest = null;
 let liveRequest = false;
 let displayedSample = null;
+let displayedPower = null;
 let chartData = null;
 let selectedTime = null;
 let selectedPointerY = null;
@@ -159,7 +161,7 @@ function renderJob(job, now) {
   const readings = el('dl', 'job-readings');
   const speed = job.fps === 0 ? '0 fps' : formatMetric(job.fps, ' fps', job.fps < 1 ? 2 : 1);
   readings.append(metricItem('近期速度', speed),
-    metricItem('已耗电量（估算）', formatMetric(job.energy?.kwh, ' kWh', 3)));
+    metricItem(job.energy?.shared ? '同期整机用电' : '整机用电（估算）', formatMetric(job.energy?.kwh, ' kWh', 3)));
   const actions = el('div', 'job-actions');
   if (job.canPreview) actions.append(videoButton(job));
   actions.append(detailsButton(job));
@@ -312,6 +314,7 @@ function displayStatus(data) {
   if (!sample) {
     if (displayedSample !== null) {
       displayedSample = null;
+      displayedPower = null;
       target.replaceChildren(el('p', 'panel empty', '正在采样…'));
       $('#gpu-summary').replaceChildren(el('p', 'empty', '正在采样…'));
       $('#gpu-details').replaceChildren();
@@ -319,8 +322,29 @@ function displayStatus(data) {
     }
     return;
   }
-  const currentSample = `${sample.time}:${data.cpuSource}:${data.nvidiaEnabled}:${data.powerSource}`;
-  if (displayedSample === currentSample) return;
+  const power = data.livePower;
+  const watts = power ? power.watts : sample.wallPower;
+  const staleAge = power?.stale && Number.isFinite(watts) ? Math.max(0, Math.floor((data.time - power.at) / 1000)) : null;
+  const currentSample = `${sample.time}:${data.cpuSource}:${data.nvidiaEnabled}`;
+  const powerKey = `${watts}:${staleAge}:${data.powerSource}`;
+  const powerTile = () => tile('整机功耗', watts, 'W', {
+    tone: 'power-tile', decimals: 1, metric: 'power',
+    detail: staleAge !== null ? `上次读数 · ${staleAge} 秒前`
+      : Number.isFinite(watts) ? '' : data.powerSource === 'off' ? '采集已关闭' : '暂无功耗读数',
+  });
+  if (displayedSample === currentSample) {
+    if (displayedPower !== powerKey) {
+      const previous = target.querySelector('.power-tile');
+      if (previous) {
+        const card = powerTile();
+        const focused = previous === document.activeElement;
+        previous.replaceWith(card);
+        if (focused) card.focus({ preventScroll: true });
+      }
+      displayedPower = powerKey;
+    }
+    return;
+  }
   const memoryPercent = 100 * sample.memory.used / sample.memory.total;
   const memoryTotal = `${(sample.memory.used / 2 ** 30).toFixed(1)} / ${(sample.memory.total / 2 ** 30).toFixed(1)} GiB`;
   const hardware = [hardwareGroup(
@@ -346,10 +370,7 @@ function displayStatus(data) {
   }
   hardware.push(hardwareGroup(
     tile('系统内存', memoryPercent, '%', { detail: memoryTotal }),
-    tile('整机功耗', sample.wallPower, 'W', {
-      tone: 'power-tile', decimals: 1, metric: 'power',
-      detail: Number.isFinite(sample.wallPower) ? '' : data.powerSource === 'off' ? '采集已关闭' : '暂无功耗读数',
-    }),
+    powerTile(),
   ));
   const focusedTile = target.contains(document.activeElement) ? document.activeElement.dataset.tile : null;
   target.replaceChildren(...hardware);
@@ -362,6 +383,7 @@ function displayStatus(data) {
   $('#gpu-details').replaceChildren(...sample.gpus.map(gpu => gpuDetails(gpu, sample.gpus.length > 1)));
   $('#gpu-advanced').hidden = !hasGpu;
   displayedSample = currentSample;
+  displayedPower = powerKey;
 }
 
 async function getJson(path, signal = AbortSignal.timeout(6000)) {
@@ -423,6 +445,7 @@ function displayJobs(jobs, now) {
   if (signature === renderedJobs) return;
   renderedJobs = signature;
   if (!filtered.length) {
+    if (menuJob && body.contains(menuJob.button)) actionsMenu.hidePopover();
     const row = el('tr');
     const cell = el('td', '', model.value || outcome ? '没有匹配的导出记录' : `最近 ${history.retentionDays ?? 7} 天没有导出记录`);
     cell.colSpan = 6;
@@ -430,7 +453,8 @@ function displayJobs(jobs, now) {
     body.replaceChildren(row);
     return;
   }
-  replaceJobContent(body, filtered.map(job => {
+  const existing = new Map([...body.querySelectorAll('tr[data-export-row]')].map(row => [row.dataset.exportRow, row]));
+  const rows = filtered.map(job => {
     const row = el('tr', 'export-row');
     const status = el('td');
     const model = el('td');
@@ -444,8 +468,43 @@ function displayJobs(jobs, now) {
     actions.append(controls);
     row.append(el('td', '', dateTime(job.started)), model,
       status, el('td', '', formatProgress(job.progress)), el('td', '', duration((elapsedUntil - job.started) / 1000)), actions);
-    return row;
-  }));
+    row.dataset.exportRow = job.id;
+    const previous = existing.get(job.id);
+    if (!previous) return row;
+    for (const index of [0, 2, 3, 4]) {
+      if (previous.cells[index].innerHTML !== row.cells[index].innerHTML)
+        previous.cells[index].replaceChildren(...row.cells[index].childNodes);
+    }
+    const oldModel = previous.cells[1].firstElementChild;
+    const newModel = row.cells[1].firstElementChild;
+    if (oldModel.textContent !== newModel.textContent) oldModel.textContent = newModel.textContent;
+    if (newModel.hasAttribute('aria-current')) oldModel.setAttribute('aria-current', newModel.getAttribute('aria-current'));
+    else oldModel.removeAttribute('aria-current');
+    const oldActions = previous.cells[5].firstElementChild;
+    const oldVideo = oldActions.querySelector('[data-video-job]');
+    const newVideo = controls.querySelector('[data-video-job]');
+    if (!oldVideo && newVideo) oldActions.prepend(newVideo);
+    else if (oldVideo && !newVideo) {
+      if (document.activeElement === oldVideo) oldActions.querySelector('[data-export-details]').focus({ preventScroll: true });
+      oldVideo.remove();
+    }
+    if (menuJob?.job.id === job.id) {
+      menuJob.job = job;
+      menuJob.action = job.ended || job.status === 'stale' ? 'remove' : job.skipHistory ? 'keep' : 'skip';
+      actionsMenu.firstElementChild.textContent = { remove: '移除记录', skip: '本次不留记录', keep: '保留本次记录' }[menuJob.action];
+    }
+    return previous;
+  });
+  const activeRow = document.activeElement?.closest('tr');
+  const menuRow = menuJob?.button.closest('tr');
+  const removed = menuRow ?? activeRow;
+  const fallbackIndex = removed?.sectionRowIndex ?? 0;
+  if (menuRow && !rows.includes(menuRow)) actionsMenu.hidePopover();
+  for (const row of [...body.children]) if (!rows.includes(row)) row.remove();
+  rows.forEach((row, index) => {
+    if (body.children[index] !== row) body.insertBefore(row, body.children[index] ?? null);
+  });
+  if (removed && !rows.includes(removed)) rows[Math.min(fallbackIndex, rows.length - 1)]?.querySelector('[data-export-menu]')?.focus({ preventScroll: true });
 }
 
 function displayReport() {
@@ -467,7 +526,7 @@ function displayReport() {
   const wall = power?.wallPower;
   $('#report-values').replaceChildren(
     metricItem(report.ongoing ? '已用时' : '导出用时', duration(report.elapsedSeconds)),
-    metricItem('估算用电量', formatMetric(wall?.kwh, ' kWh', 3)),
+    metricItem('该时段整机用电（估算）', formatMetric(wall?.kwh, ' kWh', 3)),
     metricItem('整机功耗峰值', formatMetric(wall?.peak, ' W', 1)),
     metricItem('GPU 温度峰值', formatMetric(report.peakGpuTemp, ' °C', 1)),
     metricItem('平均处理速度', formatMetric(averageSpeed(report), ' fps', 1)),
@@ -845,7 +904,7 @@ function comparisonCard(data, tag) {
     metricItem('成片设置', mediaSpec(report.specs?.output)),
     metricItem('平均处理速度', formatMetric(averageSpeed(report), ' fps', 1)),
     metricItem('每分钟成片耗电', formatMetric(energyPerMinute(report, wall), ' Wh', 1)),
-    metricItem('估算用电量', formatMetric(wall?.kwh, ' kWh', 3)),
+    metricItem('该时段整机用电（估算）', formatMetric(wall?.kwh, ' kWh', 3)),
     metricItem('整机功耗峰值', formatMetric(wall?.peak, ' W', 1)),
     metricItem('GPU 温度峰值', formatMetric(report.peakGpuTemp, ' °C', 1)),
     metricItem('功耗采样覆盖', formatMetric(coverage, '%')));
@@ -867,6 +926,7 @@ $('#compare-form').addEventListener('submit', async event => {
   compareNotice('正在读取两次导出…');
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
+    const combined = getJson('/api/history?' + new URLSearchParams(ids.map(id => ['union', id])), signal).catch(() => null);
     const reports = await Promise.all(ids.map(job => getJson(`/api/history?${new URLSearchParams({ job })}`, signal)));
     if (request.signal.aborted) return;
     const result = $('#compare-results');
@@ -874,6 +934,9 @@ $('#compare-form').addEventListener('submit', async event => {
     result.hidden = false;
     result.focus({ preventScroll: true });
     compareNotice('');
+    const total = await combined;
+    if (!request.signal.aborted && Number.isFinite(total?.kwh))
+      compareNotice('两次导出时段整机用电 ' + formatMetric(total.kwh, ' kWh', 3) + (total.overlap ? ' · 重叠时段已去重' : ''));
   } catch {
     if (!request.signal.aborted) compareNotice('暂时无法对比，请确认两条记录仍在保留期内后重试。');
   } finally {
@@ -1148,12 +1211,14 @@ function draw() {
     let previous = null;
     const singles = [];
     for (const point of samples) {
+      if (key === 'wallPower' ? !Object.hasOwn(point, key) : point.meterOnly) continue;
       if (!Number.isFinite(point[key])) {
         previous = null;
         continue;
       }
       const [x, y] = position(point.time, point[key]);
-      if (previous !== null && point.time - previous <= gapMs * 1.1) ctx.lineTo(x, y);
+      const maximumGap = key === 'wallPower' ? Math.max(gapMs, point.wallGapMs ?? 0) : gapMs;
+      if (previous !== null && point.time - previous <= maximumGap * 1.1) ctx.lineTo(x, y);
       else {
         ctx.moveTo(x, y);
         singles.push([x, y]);
@@ -1332,7 +1397,7 @@ function exportMenuButton(job) {
 
 const failureLabels = { permission: '进程访问文件时权限不足', missing_file: '进程找不到文件',
   memory: '进程报告内存不足', invalid_input: '输入数据无法读取' };
-const previewLabels = { waiting: '等待 Topaz 写出可读画面', preparing: '打开原画后准备容器',
+const previewLabels = { media_changed: '原片或成片已移动、修改或替换', waiting: '等待 Topaz 写出可读画面', preparing: '打开原画后准备容器',
   source: '原片无法读取', unavailable: '暂无可读成片', container: '浏览器容器暂不支持', storage: '主机预览临时空间不足' };
 
 function renderDetails(job, details) {
@@ -1426,10 +1491,165 @@ $('#save-export-check').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+const reviewSheet = $('#review-sheet');
+const reviewForm = $('#review-form');
+const reviewFields = reviewForm.elements;
+const reviewStatus = $('#review-status');
+const reviewItems = $('#review-items');
+const reviewShare = $('#review-share');
+const reviewReadOnly = document.documentElement.dataset.remoteRole === 'view';
+let review;
+
+function reviewButtonFor(caption, action, className = 'text-action') {
+  const button = el('button', className, caption);
+  button.type = 'button';
+  button.addEventListener('click', action);
+  return button;
+}
+
+function reviewRange({ start, end }) {
+  const stamp = value => (value / 1000).toFixed(3).replace(/\.?0+$/, '') + ' 秒';
+  return start === end ? stamp(start) : stamp(start) + ' – ' + stamp(end);
+}
+
+function clearReviewEditor() {
+  review.editing = null;
+  reviewForm.reset();
+  reviewFields.start.max = reviewFields.end.max = String(Math.ceil(review.job.durationMs) / 1000);
+  reviewForm.querySelector('button[type="submit"]').textContent = '添加检查项';
+  $('#review-cancel').hidden = true;
+}
+
+function renderReview(current) {
+  reviewStatus.textContent = current.items.length
+    ? current.items.filter(item => item.done).length + ' / ' + current.items.length + ' 已确认'
+    : '暂无检查项';
+  reviewItems.replaceChildren(...current.items.map(item => {
+    const line = el('li', 'review-item');
+    const top = el('div', 'review-item-heading');
+    top.append(el('strong', '', reviewRange(item)), el('span', item.done ? 'review-done' : 'detail', item.done ? '已确认' : '待确认'));
+    const actions = el('div', 'job-actions');
+    if (current.job.canPreview) {
+      actions.append(reviewButtonFor('对比', () => {
+        exportDetails.close();
+        openVideoComparison(current.job.id, item.start / 1000);
+      }));
+      const preview = reviewButtonFor('缩略图', () => {
+        if (line.querySelector('img')) { line.querySelector('img').remove(); return; }
+        const image = el('img', 'review-thumbnail');
+        image.alt = '成片 · ' + reviewRange(item);
+        image.addEventListener('error', () => { image.remove(); reviewStatus.textContent = '无法读取缩略图，可稍后重试。'; });
+        image.src = '/api/preview/thumbnail?' + new URLSearchParams({ job: current.job.id, at: item.start });
+        line.append(image);
+      });
+      actions.append(preview);
+      const link = comparisonLink(location.origin, current.job.id, item.start / 1000, Boolean(document.documentElement.dataset.remoteRole));
+      if (link) actions.append(reviewButtonFor('复制私有链接', async () => {
+        try { await navigator.clipboard.writeText(link); reviewStatus.textContent = '私有链接已复制。'; }
+        catch { reviewShare.value = link; reviewShare.hidden = false; reviewShare.select(); }
+      }));
+    }
+    if (!reviewReadOnly) actions.append(
+      reviewButtonFor(item.done ? '恢复待确认' : '标记已确认', () => void changeReview({ ...item, action: 'update', done: !item.done })),
+      reviewButtonFor('编辑', () => {
+        current.editing = item;
+        reviewFields.start.value = item.start / 1000;
+        reviewFields.end.value = item.end === item.start ? '' : item.end / 1000;
+        reviewFields.note.value = item.note;
+        $('#review-cancel').hidden = false;
+        reviewForm.querySelector('button[type="submit"]').textContent = '保存检查项';
+        reviewFields.note.focus();
+      }),
+      reviewButtonFor('移除', () => void changeReview({ item: item.item, action: 'remove' }))
+    );
+    line.append(top, el('p', '', item.note), actions);
+    return line;
+  }));
+  $('#review-download').disabled = !current.items.length;
+}
+
+async function changeReview(change = null) {
+  const current = review;
+  if (!current || current.busy) return;
+  current.busy = true;
+  try {
+    const endpoint = '/api/exports/review?' + new URLSearchParams({ job: current.job.id });
+    const signal = AbortSignal.any([current.controller.signal, AbortSignal.timeout(6000)]);
+    const response = await fetch(endpoint, change ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(change), signal } : { signal });
+    if (!response.ok) {
+      if (response.status === 401 && remotePage) document.dispatchEvent(new Event('topaz-remote-session-required'));
+      throw Error(response.status === 409 ? '工作单已达 32 项上限。' : response.status === 403 ? '当前设备没有修改权限。' :
+        response.status === 400 ? '请检查时间范围和检查内容。' : '暂时无法读取或保存工作单。');
+    }
+    const items = await response.json();
+    if (review !== current || current.controller.signal.aborted) return;
+    current.items = items;
+    if (change && (change.clearEditor || (change.action === 'remove' && current.editing?.item === change.item))) clearReviewEditor();
+    renderReview(current);
+  } catch (error) {
+    if (review === current && !current.controller.signal.aborted) reviewStatus.textContent = error.message;
+  } finally { current.busy = false; }
+}
+
+reviewForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const start = Math.round(Number(reviewFields.start.value) * 1000);
+  const end = reviewFields.end.value === '' ? start : Math.round(Number(reviewFields.end.value) * 1000);
+  if (end < start) { reviewStatus.textContent = '终点需在起点之后。'; return; }
+  void changeReview({ action: review.editing ? 'update' : 'add', item: review.editing?.item,
+    start, end, note: reviewFields.note.value, done: Boolean(review.editing?.done), clearEditor: true });
+});
+$('#review-cancel').addEventListener('click', clearReviewEditor);
+$('#review-bookmarks').addEventListener('click', async () => {
+  const current = review;
+  const list = $('#review-marks');
+  if (!list.hidden) { list.hidden = true; return; }
+  list.hidden = false;
+  list.textContent = '正在读取书签…';
+  const local = localPreviewBookmarks(current.job.id);
+  let shared = [];
+  try { shared = await getJson('/api/preview/bookmarks?' + new URLSearchParams({ job: current.job.id }),
+    AbortSignal.any([current.controller.signal, AbortSignal.timeout(4000)])); }
+  catch { /* Keep available local bookmarks. */ }
+  if (review !== current || current.controller.signal.aborted) return;
+  const marks = [...new Map([...local, ...shared].map(mark => [mark.time.toFixed(3), mark])).values()];
+  list.replaceChildren(...marks.map(mark => reviewButtonFor(reviewRange({ start: mark.time * 1000, end: mark.time * 1000 }) + ' · ' + (mark.note || '书签'), () => {
+    reviewFields.start.value = Math.min(mark.time, current.job.durationMs / 1000).toFixed(3);
+    reviewFields.end.value = '';
+    reviewFields.note.value ||= mark.note;
+    list.hidden = true;
+    reviewFields.note.focus();
+  })));
+  if (!marks.length) list.textContent = '没有可用书签。';
+});
+$('#review-download').addEventListener('click', () => {
+  if (!review?.items.length) return;
+  const lines = ['Topaz Monitor · 成片验收工作单', modelName(review.job), '',
+    ...review.items.map(item => [item.done ? '[x]' : '[ ]', reviewRange(item), item.note].join('  '))];
+  if (fileCheckText) lines.push('', fileCheckText);
+  const href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }));
+  const link = Object.assign(el('a'), { href, download: 'Topaz-成片验收工作单.txt' });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+});
+
 function openDetails(job) {
   exportDetails.showModal();
   renderDetails(job);
   const request = detailRequest = new AbortController();
+  review = null;
+  reviewSheet.hidden = job.status !== 'completed' || !(job.durationMs > 0);
+  if (!reviewSheet.hidden) {
+    review = { job, controller: request, items: [], editing: null };
+    reviewItems.replaceChildren();
+    reviewStatus.textContent = '正在读取工作单…';
+    $('#review-download').disabled = true;
+    reviewForm.hidden = $('#review-bookmarks').hidden = reviewReadOnly;
+    $('#review-marks').hidden = reviewShare.hidden = true;
+    clearReviewEditor();
+    void changeReview();
+  }
   async function refresh() {
     const current = findExport(job.id) ?? job;
     try {
@@ -1517,6 +1737,12 @@ for (const selector of ['#jobs', '#exports']) $(selector).addEventListener('clic
   actionsMenu.showPopover();
   button.setAttribute('aria-expanded', 'true');
   actionsMenu.firstElementChild.focus({ preventScroll: true });
+});
+actionsMenu.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  const anchor = menuJob?.button;
+  actionsMenu.hidePopover();
+  anchor?.focus({ preventScroll: true });
 });
 actionsMenu.addEventListener('toggle', event => {
   if (event.newState === 'closed' && menuJob) {

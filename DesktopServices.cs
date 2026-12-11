@@ -3,12 +3,23 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+
+internal sealed class CollectorSettingException : InvalidOperationException
+{
+    internal readonly string Field;
+
+    internal CollectorSettingException(string field, string message, Exception cause = null) : base(message, cause)
+    {
+        Field = field;
+    }
+}
 
 internal sealed class MonitorSettings
 {
@@ -22,6 +33,7 @@ internal sealed class MonitorSettings
     public string CpuSource { get; set; }
     public string CpuSensor { get; set; }
     public string PowerSource { get; set; }
+    public int XiaomiPollSeconds { get; set; }
     public string HomeAssistantUrl { get; set; }
     public string HomeAssistantEntity { get; set; }
     public string CollectorRevision { get; set; }
@@ -36,6 +48,7 @@ internal sealed class MonitorSettings
         HardwareAcceleration = true;
         CpuSource = "auto";
         PowerSource = "auto";
+        XiaomiPollSeconds = 3;
     }
 }
 
@@ -78,6 +91,9 @@ internal sealed class SensorReading
     public long? At { get; set; }
     public double? Value { get; set; }
     public string Source { get; set; }
+    public string Error { get; set; }
+    public int? Code { get; set; }
+    public int Failures { get; set; }
     public bool Enabled { get; set; }
     public bool Fresh { get; set; }
 }
@@ -117,50 +133,76 @@ internal static class DesktopServices
     internal static readonly string PowerShell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
     private static readonly string SettingsFile = Path.Combine(StateDirectory, "settings.json");
 
-    internal static MonitorSettings ReadSettings()
+    private static readonly string DraftFile = Path.Combine(StateDirectory, "settings.draft.json");
+    private static readonly string RollbackFile = Path.Combine(StateDirectory, "settings.rollback.json");
+    private static readonly string ApplyLock = Path.Combine(StateDirectory, "settings.apply.lock");
+    private static readonly string PreviousFile = Path.Combine(StateDirectory, "settings.previous.json");
+
+    private static MonitorSettings ReadFile(string path)
     {
-        if (!File.Exists(SettingsFile)) return new MonitorSettings();
-        return new JavaScriptSerializer().Deserialize<MonitorSettings>(File.ReadAllText(SettingsFile)) ?? new MonitorSettings();
+        return File.Exists(path) ? Parse<MonitorSettings>(File.ReadAllText(path)) ?? new MonitorSettings() : new MonitorSettings();
     }
 
-    internal static void SaveSettings(MonitorSettings settings)
+    internal static MonitorSettings ReadSettings() { return ReadFile(File.Exists(DraftFile) ? DraftFile : SettingsFile); }
+    internal static bool HasDraft { get { return File.Exists(DraftFile); } }
+    internal static MonitorSettings AppliedSettings() { return ReadFile(SettingsFile); }
+    internal static MonitorSettings PreviousSettings() { return File.Exists(PreviousFile) ? ReadFile(PreviousFile) : null; }
+
+    internal static string DataPath(MonitorSettings settings)
     {
+        return Path.GetFullPath(Path.Combine(Root, Environment.GetEnvironmentVariable("TOPAZ_DATA_DIR")
+            ?? (String.IsNullOrWhiteSpace(settings.DataDirectory) ? StateDirectory : settings.DataDirectory)));
+    }
+
+    internal static void ValidateSettings(MonitorSettings settings)
+    {
+        if (!Regex.IsMatch(settings.CpuSource ?? "", "^(auto|builtin|hwinfo|libre|off)$") ||
+            !Regex.IsMatch(settings.PowerSource ?? "", "^(auto|xiaomi|ha|off)$"))
+            throw new ArgumentException("采集来源无效。");
         if (settings.PowerSource == "ha")
         {
             Uri address;
             if (!Uri.TryCreate(settings.HomeAssistantUrl, UriKind.Absolute, out address)
                 || (address.Scheme != "http" && address.Scheme != "https")
                 || address.UserInfo.Length != 0 || address.Query.Length != 0 || address.Fragment.Length != 0)
-                throw new ArgumentException("请输入 Home Assistant 的 HTTP 或 HTTPS 地址。");
+                throw new CollectorSettingException("haUrl", "请输入 Home Assistant 的 HTTP 或 HTTPS 地址。");
             if (!Regex.IsMatch(settings.HomeAssistantEntity ?? "", @"^sensor\.[a-z0-9_]+$"))
-                throw new ArgumentException("请输入以 sensor. 开头的实时功率实体。");
+                throw new CollectorSettingException("haEntity", "请输入以 sensor. 开头的实时功率实体。");
         }
-        WriteSettings(settings);
+        if (settings.Port < 1 || settings.Port > 65535 || settings.RetentionDays < 1 || settings.RetentionDays > 30 ||
+            settings.SampleSeconds < 5 || settings.SampleSeconds > 60 || settings.XiaomiPollSeconds < 1 || settings.XiaomiPollSeconds > 60)
+            throw new ArgumentException("请检查端口、采样间隔或保留天数。");
     }
 
-    internal static void SaveHardwareAcceleration(bool enabled)
+    internal static void SaveSettings(MonitorSettings settings)
     {
-        var settings = ReadSettings();
-        settings.HardwareAcceleration = enabled;
-        WriteSettings(settings);
+        ValidateSettings(settings);
+        WriteSettings(settings, DraftFile);
     }
 
-    internal static void SaveRemotePreference(string value)
+    internal static void SaveHardwareAcceleration(bool enabled) { UpdatePreferences(s => s.HardwareAcceleration = enabled); }
+    internal static void SaveRemotePreference(string value) { UpdatePreferences(s => s.RemotePreference = value); }
+
+    private static void UpdatePreferences(Action<MonitorSettings> update)
     {
-        var settings = ReadSettings();
-        settings.RemotePreference = value;
-        WriteSettings(settings);
+        var applied = AppliedSettings();
+        update(applied);
+        WriteSettings(applied, SettingsFile);
+        if (!File.Exists(DraftFile)) return;
+        var draft = ReadFile(DraftFile);
+        update(draft);
+        WriteSettings(draft, DraftFile);
     }
 
-    private static void WriteSettings(MonitorSettings settings)
+    private static void WriteSettings(MonitorSettings settings, string path)
     {
         Directory.CreateDirectory(StateDirectory);
-        string temporary = SettingsFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(settings), new UTF8Encoding(false));
-            if (File.Exists(SettingsFile)) File.Replace(temporary, SettingsFile, null);
-            else File.Move(temporary, SettingsFile);
+            if (File.Exists(path)) File.Replace(temporary, path, null);
+            else File.Move(temporary, path);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
@@ -220,9 +262,90 @@ internal static class DesktopServices
         catch (IOException) { return null; }
     }
 
+    private static void Preflight(MonitorSettings config, MonitorStatus current)
+    {
+        ValidateSettings(config);
+        if (!current.NodeAvailable) throw new InvalidOperationException("缺少 Node.js 运行组件。");
+        if (!String.IsNullOrWhiteSpace(config.LogDirectory) && !Directory.Exists(Path.Combine(Root, config.LogDirectory)))
+            throw new CollectorSettingException("log", "Topaz 日志目录不存在。");
+        try
+        {
+            var directory = DataPath(config);
+            Directory.CreateDirectory(directory);
+            using (File.Create(Path.Combine(directory, ".write-check-" + Guid.NewGuid().ToString("N")), 4096, FileOptions.DeleteOnClose)) { }
+            var database = Path.Combine(directory, "monitor.sqlite");
+            if (File.Exists(database))
+                using (File.Open(database, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)) { }
+        }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException)) throw;
+            throw new CollectorSettingException("data", "数据库或数据目录无法写入。", error);
+        }
+        if (current.ActivePort == config.Port) return;
+        var listener = new TcpListener(IPAddress.Loopback, config.Port);
+        listener.ExclusiveAddressUse = true;
+        try { listener.Start(); }
+        catch (SocketException) { throw new CollectorSettingException("port", "本机采集端口已被占用或无法绑定。"); }
+        finally { listener.Stop(); }
+    }
+
     internal static void RestartAndWait(MonitorSettings config)
     {
-        Control("StopMonitor");
+        Directory.CreateDirectory(StateDirectory);
+        using (File.Open(ApplyLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
+        {
+            if (File.Exists(RollbackFile))
+            {
+                Control("StopMonitor");
+                WriteSettings(ReadFile(RollbackFile), SettingsFile);
+                File.Delete(RollbackFile);
+            }
+            ApplySettings(config);
+        }
+    }
+
+    private static void ApplySettings(MonitorSettings config)
+    {
+        var current = Status();
+        if (Environment.GetEnvironmentVariable("TOPAZ_PORT") != null)
+            throw new InvalidOperationException("当前端口由 TOPAZ_PORT 指定，请先移除覆盖再应用。");
+        Preflight(config, current);
+        CommitSettings(config, current.ActivePort > 0, () => Control("StopMonitor"), StartAndWait);
+    }
+
+    private static void CommitSettings(MonitorSettings config, bool wasRunning, Action stop, Action<MonitorSettings> start)
+    {
+        var previous = AppliedSettings();
+        WriteSettings(previous, RollbackFile);
+        try
+        {
+            stop();
+            WriteSettings(config, SettingsFile);
+            start(config);
+            if (previous.CollectorRevision != config.CollectorRevision) WriteSettings(previous, PreviousFile);
+            File.Delete(DraftFile);
+            File.Delete(RollbackFile);
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                stop();
+                WriteSettings(previous, SettingsFile);
+                File.Delete(RollbackFile);
+                if (wasRunning) start(previous);
+            }
+            catch (Exception rollback)
+            {
+                throw new InvalidOperationException("应用失败，并且未能确认恢复。 " + failure.Message + " " + rollback.Message, rollback);
+            }
+            throw new InvalidOperationException("应用失败，已恢复上一份配置。草稿仍可编辑。 " + failure.Message, failure);
+        }
+    }
+
+    private static void StartAndWait(MonitorSettings config)
+    {
         long requestedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         Control("StartMonitor");
         var elapsed = Stopwatch.StartNew();
@@ -234,13 +357,13 @@ internal static class DesktopServices
             {
                 status = Status();
                 nextStatus = elapsed.ElapsedMilliseconds + 3000;
-                if (status != null && status.PortInUse) throw new InvalidOperationException("预期端口已被占用，设置已保存。");
+                if (status != null && status.PortInUse) throw new InvalidOperationException("预期端口已被占用。");
             }
             var health = status != null && status.ActivePort == config.Port ? Health(status) : null;
             if (health != null && health.StartedAt >= requestedAt && health.Revision == config.CollectorRevision && health.SampleFresh) return;
             Thread.Sleep(550);
         }
-        throw new TimeoutException("设置已保存，但未在预期端口确认到新采样。请刷新诊断。");
+        throw new TimeoutException("未在预期端口确认到新采样。");
     }
 
     internal static string Control(string mode, string extra = "", string input = null)
@@ -254,6 +377,11 @@ internal static class DesktopServices
         Control("SaveCredential", "-Credential " + type, input);
     }
 
+    internal static void ConfigureCpuTemperature(bool disable)
+    {
+        RunScript("install-cpu-temperature.ps1", disable ? "-Disable" : "", null, 120000);
+    }
+
     internal static RemoteStatus Remote(string mode, int port)
     {
         return Parse<RemoteStatus>(RunScript("tailscale-private.ps1",
@@ -263,6 +391,30 @@ internal static class DesktopServices
     private static T Parse<T>(string value)
     {
         return new JavaScriptSerializer().Deserialize<T>(value);
+    }
+
+    internal static void TransferHistory(string mode, string from, string to)
+    {
+        var runtime = Path.Combine(Root, @"runtime\node.exe");
+        if (!File.Exists(runtime)) throw new InvalidOperationException("缺少 Node.js 运行组件。");
+        var command = new ProcessStartInfo {
+            FileName = runtime,
+            Arguments = "\"" + Path.Combine(Root, "configuration-history.mjs") + "\" " + mode + " \"" + from + "\" \"" + to + "\"",
+            WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        using (var process = Process.Start(command))
+        {
+            var log = process.StandardError.ReadToEndAsync();
+            process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(120000))
+            {
+                process.Kill();
+                throw new TimeoutException("历史备份操作超时。");
+            }
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException("未能迁移历史记录。请检查快照格式、磁盘空间及目录权限。", new IOException(log.Result));
+        }
     }
 
     private static string RunScript(string script, string arguments, string input, int timeout)
@@ -300,7 +452,16 @@ internal static class DesktopServices
             string text = output.GetAwaiter().GetResult().Trim();
             string detail = error.GetAwaiter().GetResult().Trim();
             if (process.ExitCode != 0)
+            {
+                if (script == "install-cpu-temperature.ps1" && detail.Length == 0)
+                {
+                    if (process.ExitCode == 4) detail = "请先安装官方 PawnIO 驱动。";
+                    else if (process.ExitCode == 5) detail = "当前目录缺少 CPU 温度组件，请重新解压完整发布包。";
+                    else if (process.ExitCode == 7) detail = "内置检测器未能读取 CPU 封装温度。";
+                    else if (process.ExitCode == 8) detail = "CPU 温度组件完整性检查失败，请重新解压完整发布包。";
+                }
                 throw new InvalidOperationException(detail.Length == 0 ? "Windows 操作失败。" : detail);
+            }
             return text;
         }
     }

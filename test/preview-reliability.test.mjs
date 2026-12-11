@@ -309,3 +309,53 @@ test('an absent startup certificate still registers retry and exposes the config
   assert.equal(direct.grant('export'), null);
   assert.equal(interval.mock.callCount(), 1);
 });
+
+test('original remux stops after its last viewer leaves without blocking the next viewer', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'topaz-remux-test-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const input = join(folder, 'source.mkv'), second = join(folder, 'second.mkv'), output = join(folder, 'output.mp4');
+  for (const file of [input, second, output]) writeFileSync(file, 'fixture');
+  const previousPath = process.env.TOPAZ_PREVIEW_FFMPEG;
+  process.env.TOPAZ_PREVIEW_FFMPEG = process.execPath;
+  const callbacks = new Map(), conversions = [];
+  const began = Date.now();
+  const clock = t.mock.method(Date, 'now', () => began);
+  const intervals = t.mock.method(globalThis, 'setInterval', (callback, delay) => {
+    callbacks.set(delay, callback);
+    return { unref() { return this; } };
+  });
+  const mocked = t.mock.method(childProcess, 'execFile', (_, _args, _options, finish) => {
+    const child = { cancelled: false, kill() { this.cancelled = true; }, finish };
+    conversions.push(child);
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    const respond = videoPreview(id => ({ id, input: id === 'second' ? second : input, output,
+      durationMs: 10000, totalFrames: 240, started: began - 5000, updated: began, status: 'completed' }));
+    const request = (job, view, close = false) => {
+      const url = new URL('http://localhost/api/preview' + (close ? '/view' : ''));
+      url.search = new URLSearchParams({ job, view });
+      const response = { writeHead() { return this; }, end() {} };
+      return respond({ method: close ? 'POST' : 'GET', headers: {} }, url, response);
+    };
+    await request('first', 'viewer-0000000000000001');
+    await request('second', 'viewer-0000000000000002');
+    assert.equal(conversions.length, 1);
+    await request('first', 'viewer-0000000000000001', true);
+    clock.mock.mockImplementation(() => began + 11_000);
+    callbacks.get(2000)();
+    assert.equal(conversions[0].cancelled, true);
+    conversions[0].finish(Error('cancelled'));
+    await request('second', 'viewer-0000000000000002');
+    assert.equal(conversions.length, 2);
+    conversions[1].finish(Error('end fixture'));
+  } finally {
+    mocked.mock.restore();
+    intervals.mock.restore();
+    clock.mock.restore();
+    syncBuiltinESMExports();
+    if (previousPath === undefined) delete process.env.TOPAZ_PREVIEW_FFMPEG;
+    else process.env.TOPAZ_PREVIEW_FFMPEG = previousPath;
+  }
+});

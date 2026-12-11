@@ -9,6 +9,8 @@ import { previewStorage } from './preview-storage.mjs';
 const validVideo = /^[a-z]:[\\/](?!.*[<>":|*?]).+\.(?:mp4|mov|m4v|mkv|m2ts|mts|ts|avi|webm|mxf)$/i;
 const nativeType = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
 const idleMs = 2 * 60_000;
+const audioSpan = 30;
+const viewIdleMs = 10_000;
 const copyableAudio = new Set(['aac', 'mp3']);
 
 function localVideo(path) {
@@ -87,6 +89,8 @@ function streamMedia(req, res, item, size, onClose) {
 export function videoPreview(findJob) {
   const scans = new Map();
   const prepared = new Map();
+  const prepareWaiters = new Map();
+  const prepareQueue = new Map();
   const audioFiles = new Map();
   const inspected = new Map();
   const storage = previewStorage();
@@ -94,6 +98,7 @@ export function videoPreview(findJob) {
   let streams = 0;
   let ffmpeg;
   let probing = null;
+  let thumbnailBusy = false;
   let working = null;
   let audioWorking = null;
   const smooth = smoothPreview({ findJob, describe, findFfmpeg, localVideo, sendMedia, storage });
@@ -131,30 +136,59 @@ export function videoPreview(findJob) {
   }, 20_000);
   sweep.unref();
 
-  function prepare(item, start) {
+  function presence(job, view, close = false) {
+    if (!/^[a-z0-9-]{16,64}$/i.test(view ?? '')) return;
+    const key = job + ':' + view;
+    if (close) prepareWaiters.delete(key);
+    else if (prepareWaiters.size < 96 || prepareWaiters.has(key)) prepareWaiters.set(key, { job, time: Date.now() });
+  }
+
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of prepareWaiters) if (now - entry.time > viewIdleMs) prepareWaiters.delete(key);
+    for (const [key, entry] of prepareQueue) if (now - entry.time > viewIdleMs) prepareQueue.delete(key);
+    if (!working || working.cancelled) return;
+    const viewers = new Set([...prepareWaiters.values()].map(entry => entry.job));
+    if ([...working.jobs].some(job => viewers.has(job))) working.lastViewer = now;
+    else if (now - working.lastViewer > viewIdleMs) {
+      working.cancelled = true;
+      working.child?.kill();
+    }
+  }, 2000).unref();
+
+  function prepare(item, start, id) {
     if (item.type) return { item };
     const key = [item.revision, item.stat.size, item.stat.mtimeMs].join(':');
     let entry = prepared.get(key);
     if (entry) {
       entry.used = Date.now();
+      if (start && entry === working && entry.jobs.size < 96) entry.jobs.add(id);
       const cached = entry.path ? localVideo(entry.path) : null;
       if (!entry.path || cached) return { item: cached, state: entry.state, audio: entry.audio };
       storage.release(entry.folder);
       prepared.delete(key);
     }
-    if (!start || working) return { state: 'preparing' };
+    if (!start) return { state: 'preparing' };
+    if (prepareQueue.size < 12 || prepareQueue.has(key)) prepareQueue.set(key, { time: Date.now() });
+    if (working || (prepareQueue.size && prepareQueue.keys().next().value !== key)) return { state: 'preparing' };
+    prepareQueue.delete(key);
     ffmpeg ??= findFfmpeg();
     if (!ffmpeg) return { state: 'container' };
     const reserved = item.stat.size + Math.max(64 * 1024 ** 2, Math.ceil(item.stat.size / 10));
     const folder = prepared.size < 8 ? storage.reserve('original', reserved) : null;
     if (!folder) return { state: 'storage' };
     const output = join(folder, 'original.mp4');
-    entry = { folder, state: 'preparing', used: Date.now() };
+    entry = { folder, state: 'preparing', used: Date.now(), lastViewer: Date.now(), jobs: new Set([id]) };
     prepared.set(key, entry);
     working = entry;
     const complete = (error, audio) => {
       working = null;
       entry.used = Date.now();
+      if (entry.cancelled) {
+        prepared.delete(key);
+        storage.release(folder);
+        return;
+      }
       const produced = error ? null : localVideo(output);
       if (!produced || produced.stat.size >= reserved - 20 * 1024 ** 2) {
         entry.state = 'container';
@@ -168,8 +202,9 @@ export function videoPreview(findJob) {
     };
     const deadline = Date.now() + 180_000;
     function remux(audioIndex) {
+      if (entry.cancelled) return complete();
       const audio = Number.isSafeInteger(audioIndex);
-      execFile(ffmpeg, [
+      entry.child = execFile(ffmpeg, [
         '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file', '-i', item.file,
         '-map', '0:v:0', '-c:v', 'copy', ...(audio ? ['-map', `0:${audioIndex}`, '-c:a', 'copy'] : ['-an']),
         '-sn', '-dn', '-fs', String(reserved - 16 * 1024 ** 2), '-movflags', '+faststart', output,
@@ -180,7 +215,7 @@ export function videoPreview(findJob) {
     }
     const probe = join(dirname(ffmpeg), 'ffprobe.exe');
     if (existsSync(probe)) {
-      execFile(probe, ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a',
+      entry.child = execFile(probe, ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a',
         '-show_entries', 'stream=index,codec_name:stream_disposition=default', '-of', 'json', item.file],
       { windowsHide: true, timeout: 6000, maxBuffer: 64 * 1024 }, (error, stdout) => {
         let audioIndex = null;
@@ -220,24 +255,32 @@ export function videoPreview(findJob) {
     return input.type === 'video/mp4' || input.type === 'video/quicktime' ? scan(input, false, true)?.audio ?? null : null;
   }
 
-  async function sendSourceAudio(req, res, id) {
+  async function sendSourceAudio(req, res, id, rawIndex) {
     if (res.destroyed) return;
     if (audioWorking?.cancelled) await audioWorking.ready;
     if (res.destroyed) return;
     const job = findJob(id);
     const input = localVideo(job?.input);
     const duration = job?.durationMs / 1000;
-    const offset = job?.sourceOffset ?? 0;
-    if (!input || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(offset) || offset < 0 ||
-        sourceHasAudio(job, input) === false) return res.writeHead(404).end();
-    const key = JSON.stringify([input.revision, input.stat.size, input.stat.mtimeMs, offset, duration]);
+    const index = rawIndex === null ? 0 : /^\d{1,8}$/.test(rawIndex) ? Number(rawIndex) : -1;
+    const start = index * audioSpan;
+    const offset = (job?.sourceOffset ?? 0) + start;
+    const span = Math.min(audioSpan + 2, duration - start);
+    if (!input || !Number.isFinite(duration) || duration <= 0 || index < 0 || span <= 0 || !Number.isFinite(offset) || offset < 0 ||
+        sourceHasAudio(job, input) === false) return res.writeHead(404, { 'X-Topaz-Audio': 'source_missing' }).end();
+    const key = JSON.stringify([input.revision, input.stat.size, input.stat.mtimeMs, offset, span]);
     let entry = audioFiles.get(key);
     if (!entry) {
       if (audioWorking) return res.writeHead(503, { 'Retry-After': '1' }).end();
       ffmpeg ??= findFfmpeg();
-      if (!ffmpeg) return res.writeHead(503).end();
-      const bytes = Math.ceil(duration * 32_000) + 2 * 1024 ** 2;
-      const folder = audioFiles.size < 8 && bytes <= 256 * 1024 ** 2 ? storage.reserve('audio', bytes) : null;
+      if (!ffmpeg) return res.writeHead(503, { 'X-Topaz-Audio': 'encoder_missing' }).end();
+      const bytes = Math.ceil(span * 32_000) + 2 * 1024 ** 2;
+      if (audioFiles.size >= 8) {
+        const oldest = [...audioFiles].filter(([, item]) => !item.waiters && !reading.has(item.file))
+          .sort(([, a], [, b]) => a.used - b.used)[0];
+        if (oldest) { storage.release(oldest[1].folder); audioFiles.delete(oldest[0]); }
+      }
+      const folder = audioFiles.size < 8 ? storage.reserve('audio', bytes) : null;
       if (!folder) return res.writeHead(503).end();
       const file = join(folder, 'source.m4a');
       entry = { folder, file, used: Date.now(), waiters: 0 };
@@ -246,9 +289,9 @@ export function videoPreview(findJob) {
       entry.ready = new Promise(resolve => {
         entry.child = execFile(ffmpeg, [
           '-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file', '-threads', '1',
-          '-ss', String(offset), '-i', input.file, '-t', String(duration), '-map', '0:a:0', '-vn', '-sn', '-dn',
+          '-ss', String(offset), '-i', input.file, '-t', String(span), '-map', '0:a:0', '-vn', '-sn', '-dn',
           '-ac', '2', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-fs', String(bytes), file,
-        ], { windowsHide: true, timeout: 90_000, maxBuffer: 64 * 1024 }, error => {
+        ], { windowsHide: true, timeout: 16_000, maxBuffer: 64 * 1024 }, error => {
           audioWorking = null;
           entry.child = null;
           entry.used = Date.now();
@@ -284,7 +327,7 @@ export function videoPreview(findJob) {
       release();
     }
     if (res.destroyed) return;
-    if (!size || !findJob(id)) return res.writeHead(404).end();
+    if (!size || !findJob(id)) return res.writeHead(404, { 'X-Topaz-Audio': 'audio_conversion_failed' }).end();
     return sendMedia(req, res, { file: entry.file, type: 'audio/mp4' }, size);
   }
 
@@ -363,9 +406,9 @@ export function videoPreview(findJob) {
       limit = state.bytes;
       audio = state.audio ?? null;
     }
-    const source = raw ? { item: rawSource } : prepare(rawSource, start);
+    const source = raw ? { item: rawSource } : prepare(rawSource, start, id);
     if (!source.item) return { ...unavailable, state: source.state };
-    const output = raw ? { item: rawOutput } : prepare(rawOutput, start);
+    const output = raw ? { item: rawOutput } : prepare(rawOutput, start, id);
     if (!output.item) return { ...unavailable, state: output.state };
     return { state: 'ready', active, duration, available, limit, audio: output.audio ?? audio, source: source.item, output: output.item, rawSource,
       sourceOffset: job.sourceOffset ?? 0, fps, done };
@@ -412,10 +455,39 @@ export function videoPreview(findJob) {
     return { supported: true, spans: [] };
   }
 
+  function thumbnail(req, res, job, at) {
+    if (req.method !== 'GET' || job?.status !== 'completed' || !/^\d{1,12}$/.test(at ?? '') || Number(at) > job.durationMs)
+      return res.writeHead(404).end();
+    const item = [job.finalOutput, job.output].map(localVideo).find(item => item && item.stat.mtimeMs >= job.started - 1500);
+    ffmpeg ??= findFfmpeg();
+    if (!item || !ffmpeg) return res.writeHead(404).end();
+    if (thumbnailBusy) return res.writeHead(503, { 'Retry-After': '1' }).end();
+    thumbnailBusy = true;
+    const child = execFile(ffmpeg, ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
+      '-ss', String(Math.min(Number(at), Math.max(0, job.durationMs - 100)) / 1000), '-i', item.file,
+      '-map', '0:v:0', '-vf', 'scale=320:-2', '-an', '-frames:v', '1', '-threads', '1', '-c:v', 'mjpeg',
+      '-f', 'image2pipe', 'pipe:1'], { encoding: 'buffer', windowsHide: true, timeout: 6000, maxBuffer: 320 * 1024 },
+    (error, image) => {
+      thumbnailBusy = false;
+      res.removeListener('close', cancel);
+      if (res.destroyed) return;
+      if (error || !image?.length || !findJob(job.id)) return res.writeHead(404).end();
+      res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end(image);
+    });
+    const cancel = () => child.kill();
+    res.once('close', cancel);
+  }
+
   async function respond(req, url, res) {
     const id = url.searchParams.get('job');
-    if (url.pathname === '/api/preview/audio') return sendSourceAudio(req, res, id);
+    if (url.pathname === '/api/preview/thumbnail') return thumbnail(req, res, findJob(id), url.searchParams.get('at'));
+    if (url.pathname === '/api/preview/audio') return sendSourceAudio(req, res, id, url.searchParams.get('part'));
     if (url.pathname === '/api/preview/smooth') return smooth.segment(req, res, url);
+    if (url.pathname === '/api/preview/view' && req.method === 'POST') {
+      if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return res.writeHead(403).end();
+      if (id && id.length <= 256) presence(id, url.searchParams.get('view'), true);
+      return res.writeHead(204).end();
+    }
     if (url.pathname === '/api/preview/media' && url.searchParams.has('smooth')) return smooth.media(req, res, url);
     if (url.pathname === '/api/preview/details') {
       const job = findJob(id);
@@ -427,6 +499,7 @@ export function videoPreview(findJob) {
         .end(req.method === 'HEAD' ? undefined : JSON.stringify({ state, available, actual, expectedHdr: job.hdrColor === true }));
     }
     const metadata = url.pathname === '/api/preview';
+    if (metadata && req.method === 'GET' && id && id.length <= 256) presence(id, url.searchParams.get('view'));
     const info = describe(id, metadata && req.method === 'GET');
     if (!info) return res.writeHead(404).end();
     if (metadata) {

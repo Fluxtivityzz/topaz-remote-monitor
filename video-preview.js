@@ -195,7 +195,7 @@ function syncControls(v) {
   nextFrame.disabled = play.disabled || current >= available - .001 ||
     (index >= 0 && window.first + index >= window.total - 1 && window.available >= available - .001);
   const audioMissing = v.info.sourceAudio === false;
-  const audioMessage = audioMissing ? '原片无音轨' : v.audioError ? '原片声音暂不可用，可点声音按钮重试'
+  const audioMessage = audioMissing ? '原片无音轨' : v.audioError ? (v.audioError === 'source_missing' ? '原片不存在或无音轨' : v.audioError === 'audio_conversion_failed' ? '音轨转换失败，可点声音按钮重试' : '原片声音暂不可用，可点声音按钮重试')
     : v.wantsAudio && !v.nativeAudio && sourceAudio.readyState < 1 ? '正在准备原片声音…' : '';
   audio.disabled = play.disabled || audioMissing;
   audioNote.hidden = !audioMessage;
@@ -367,21 +367,41 @@ function audioFollowsVideo(v) {
     videos.every(video => !video.paused && !video.seeking);
 }
 
+function audioPartUrl(v, part) {
+  return '/api/preview/audio?' + new URLSearchParams({ job: v.id, part });
+}
+
+function selectAudioPart(v, time) {
+  const part = Math.floor(Math.max(0, time) / 30);
+  if (v.audioPart === part && sourceAudio.hasAttribute('src') && !v.audioError) return;
+  v.audioPart = part;
+  v.audioStarting = null;
+  v.audioError = false;
+  sourceAudio.preload = 'auto';
+  sourceAudio.src = audioPartUrl(v, part);
+}
+
 function prepareSeparateAudio(v) {
   v.nativeAudio = false;
   source.muted = true;
-  if (!sourceAudio.hasAttribute('src') || v.audioError) {
-    v.audioError = false;
-    sourceAudio.preload = 'auto';
-    sourceAudio.src = '/api/preview/audio?' + new URLSearchParams({ job: v.id });
-  }
+  selectAudioPart(v, position(v));
 }
 
 function syncAudio(v, gesture = false) {
   if (!v.wantsAudio || v.nativeAudio || v.audioError || !sourceAudio.hasAttribute('src')) return;
   const follows = audioFollowsVideo(v);
   if (!follows && !gesture) return;
-  const at = follows ? outputTime(v) : position(v);
+  const time = follows ? outputTime(v) : position(v);
+  if (v.audioPart !== undefined) {
+    selectAudioPart(v, time);
+    const following = v.audioPart + 1;
+    if (follows && following * 30 - time < 6 && following * 30 < v.info.duration && following !== v.prefetchedAudio) {
+      v.prefetchedAudio = following;
+      fetch(audioPartUrl(v, following), { method: 'HEAD',
+        signal: AbortSignal.any([v.controller.signal, AbortSignal.timeout(15000)]) }).catch(() => {});
+    }
+  }
+  const at = Math.max(0, time - 30 * (v.audioPart ?? 0));
   if (at >= sourceAudio.duration) return;
   const tolerance = appleMobile ? .19 : .09;
   if (sourceAudio.readyState >= 1 && !sourceAudio.seeking &&
@@ -402,8 +422,8 @@ function syncAudio(v, gesture = false) {
   }).finally(() => { if (v.audioStarting === attempt) v.audioStarting = null; });
 }
 
-function failAudio(v) {
-  v.audioError = true;
+function failAudio(v, reason = true) {
+  v.audioError = reason;
   v.wantsAudio = false;
   sourceAudio.pause();
   syncControls(v);
@@ -768,7 +788,7 @@ function pauseForComparison(v) {
   v.buffering = false;
   const at = Math.max(0, Math.min(outputTime(v), edge - .001));
   const target = v.pending = { at, seeking: false, filling: true, forceSeek: true };
-  setStatus('正在对齐暂停画面…');
+  setStatus('正在定位画面…');
   syncControls(v);
   const fps = v.info.fps || 24;
   function settle(window) {
@@ -921,7 +941,7 @@ function bufferTogether(v) {
   v.epoch++;
   pauseBoth(v);
   syncControls(v);
-  setStatus('等待视频数据，两路就绪后继续…');
+  setStatus('视频缓冲中…');
   if (!v.smooth) watchOriginalBuffer(v);
 }
 
@@ -1038,12 +1058,16 @@ async function refresh(v) {
   v.requesting = true;
   clearTimeout(v.timer);
   try {
-    const query = new URLSearchParams({ job: v.id });
+    const query = new URLSearchParams({ job: v.id, view: v.viewer });
     const signal = AbortSignal.any([v.controller.signal, AbortSignal.timeout(6000)]);
     const response = await fetch('/api/preview?' + query, { signal });
     if (!response.ok) {
       await response.body?.cancel();
-      if (view === v) setStatus('这条记录的原画资料已不可用');
+      if (view === v && response.status === 401) {
+        document.dispatchEvent(new Event('topaz-remote-session-required'));
+        setStatus('正在恢复远程会话…');
+        v.retry = true;
+      } else if (view === v) setStatus(response.status === 404 ? '这条记录的原画资料已不可用' : '连接暂时中断，正在重试…');
       if (response.status === 404 && view === v) {
         v.retry = v.wantsPlay = false;
         cancelSteps(v);
@@ -1086,7 +1110,7 @@ async function refresh(v) {
     } else {
       v.retry = info.active || info.state === 'preparing';
       if (v.loaded && v.retry) return;
-      setStatus(({ waiting: '等待 Topaz 写出第一段可播放画面…', preparing: '正在重新封装原始码流…',
+      setStatus(({ waiting: '等待 Topaz 写入首段画面…', preparing: '正在重新封装原始码流…',
         source: '原片已移动或无法读取', unavailable: '成片已移动或暂无可读画面',
         container: '当前容器无法在保留原码流的情况下播放', storage: '主机预览临时空间不足' })[info.state] ?? '原画暂不可用');
     }
@@ -1101,7 +1125,7 @@ async function refresh(v) {
 export function openVideoComparison(id, initialTime = null) {
   if (view) return;
   const saved = initialTime === null ? resumePosition(id) : null;
-  const v = { id, controller: new AbortController(), info: { duration: 0, available: 0 },
+  const v = { id, viewer: crypto.randomUUID(), controller: new AbortController(), info: { duration: 0, available: 0 },
     wantsPlay: initialTime === null && !saved, initialTime, opener: document.activeElement, retry: true,
     resume: saved, remembering: initialTime === null && !saved, savedAt: -Infinity,
     epoch: 0, lastTick: 0, lastSync: 0, mapPaint: -Infinity, steps: 0, originalCache: true };
@@ -1152,7 +1176,12 @@ export function openVideoComparison(id, initialTime = null) {
 
 function closeComparison() {
   const v = view;
-  if (v) rememberView(v, true);
+  if (v) {
+    rememberView(v, true);
+    fetch('/api/preview/view?' + new URLSearchParams({ job: v.id, view: v.viewer }), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+    }).catch(() => {});
+  }
   view = null;
   if (!v) return;
   resetComparisonInput();
@@ -1295,7 +1324,9 @@ audio.addEventListener('click', () => {
   if (!v || audio.disabled) return;
   v.wantsAudio = !v.wantsAudio;
   if (v.wantsAudio) {
-    if (appleMobile && !v.smooth && source.audioTracks?.length && Array.from(source.audioTracks).some(track => track.enabled)) {
+    const nativeTrack = source.audioTracks?.length
+      ? Array.from(source.audioTracks).some(track => track.enabled) : source.webkitAudioDecodedByteCount > 0;
+    if (!v.smooth && nativeTrack) {
       v.nativeAudio = true;
       v.audioError = false;
       v.audioStarting = null;
@@ -1320,13 +1351,24 @@ audio.addEventListener('click', () => {
 });
 sourceAudio.addEventListener('loadedmetadata', () => {
   if (!view?.wantsAudio || view.nativeAudio) return;
-  const at = Math.min(position(view), sourceAudio.duration);
+  const at = Math.min(Math.max(0, position(view) - 30 * (view.audioPart ?? 0)), sourceAudio.duration);
   if (Number.isFinite(at) && at < sourceAudio.duration) sourceAudio.currentTime = at;
   syncAudio(view);
   syncControls(view);
 });
-sourceAudio.addEventListener('error', () => {
-  if (view?.wantsAudio && !view.nativeAudio && sourceAudio.hasAttribute('src')) failAudio(view);
+sourceAudio.addEventListener('error', async () => {
+  const v = view;
+  if (!v?.wantsAudio || v.nativeAudio || !sourceAudio.hasAttribute('src')) return;
+  const part = v.audioPart;
+  failAudio(v);
+  try {
+    const response = await fetch(audioPartUrl(v, part), { method: 'HEAD',
+      signal: AbortSignal.any([v.controller.signal, AbortSignal.timeout(4500)]) });
+    if (view === v && v.audioPart === part && v.audioError) {
+      v.audioError = response.headers.get('X-Topaz-Audio') || true;
+      syncControls(v);
+    }
+  } catch { /* The manual retry remains available. */ }
 });
 dialog.addEventListener('keydown', event => {
   if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest('#video-bookmark-form input')) return;

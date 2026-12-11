@@ -18,13 +18,15 @@ internal sealed partial class MonitorDesktop : Window
     private static readonly Brush Accent = DesktopAppearance.Brand;
     private static readonly string[] PageNames = { "概览", "远程访问", "配对设备", "采集与历史", "硬件与功耗", "应用设置", "诊断" };
     private static readonly string[] PageIcons = { "\uE80F", "\uE71B", "\uE772", "\uE9D9", "\uE945", "\uE713", "\uE946" };
-    private static readonly string[] CpuValues = { "auto", "hwinfo", "libre", "off" };
+    private static readonly string[] CpuValues = { "auto", "builtin", "hwinfo", "libre", "off" };
     private static readonly string[] PowerValues = { "auto", "xiaomi", "ha", "off" };
 
     private readonly TextBlock title = Text("概览", 33, Ink, true);
     private readonly MonitorStatusBadge headline = new MonitorStatusBadge();
     private readonly TextBlock message = Text("", 12, Muted);
     private readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(8) };
+    private readonly TextBlock[] pendingDots = new TextBlock[PageNames.Length];
+    private FrameworkElement powerStatusCard;
     private readonly Button[] navigation = new Button[PageNames.Length];
     private readonly ScrollViewer[] pages = new ScrollViewer[PageNames.Length];
     private readonly NavigationMotion motion;
@@ -33,11 +35,14 @@ internal sealed partial class MonitorDesktop : Window
     private readonly NumberField days = new NumberField(1, 30);
     private readonly SettingField logPath = new SettingField("使用 Topaz 默认日志目录");
     private readonly SettingField dataPath = new SettingField("使用项目的 data 目录");
-    private readonly ComboBox cpu = SelectBox("自动选择", "HWiNFO", "Libre Hardware Monitor", "关闭采集");
+    private readonly ComboBox cpu = SelectBox("自动选择", "内置检测", "HWiNFO", "Libre Hardware Monitor", "关闭采集");
     private readonly SettingField sensor = new SettingField("自动选择传感器");
     private readonly SettingSwitch nvidia = new SettingSwitch("采集 NVIDIA GPU 数据");
     private readonly ComboBox power = SelectBox("自动选择", "米家智能插座 3", "Home Assistant", "关闭采集");
+    private readonly NumberField xiaomiPoll = new NumberField(1, 60);
     private readonly TextBlock xiaomiStatus = Text("扫码后自动识别插座并保存凭据。", 13, Muted);
+    private readonly TextBlock powerReading = Text("等待后台采集", 13, Muted);
+    private readonly TextBlock cpuReading = Text("等待后台采集", 13, Muted);
     private readonly SettingField haUrl = new SettingField("http://homeassistant.local:8123");
     private readonly SettingField haEntity = new SettingField("sensor.computer_power");
     private readonly SettingField haToken = new SettingField("输入访问令牌", true);
@@ -45,7 +50,7 @@ internal sealed partial class MonitorDesktop : Window
     private readonly TextBlock remoteMessage = Text("正在检查 Tailscale…", 14, Muted);
     private readonly TextBlock diagnostics = Text("正在读取诊断信息…", 14, Muted);
     private readonly TextBlock temperatureDiagnostics = Text("—", 13, Muted);
-    private readonly TextBlock reloadDescription = Text("重新加载已保存的采集设置。", 13, Muted);
+    private readonly TextBlock reloadDescription = Text("应用已保存的草稿并验证新采样。", 13, Muted);
     private readonly TextBlock graphics = Text("", 14, Muted);
     private readonly SettingSwitch hardwareAcceleration = new SettingSwitch("硬件加速", true);
     private readonly SettingSwitch monitoring = new SettingSwitch("后台监控", true);
@@ -127,25 +132,10 @@ internal sealed partial class MonitorDesktop : Window
         header.Children.Add(title);
         main.Children.Add(header);
 
-        var preferences = DesktopServices.ReadSettings();
-        configuredPort = preferences.Port;
-        savedRevision = preferences.CollectorRevision;
-        port.Value = preferences.Port;
-        sample.Value = preferences.SampleSeconds;
-        days.Value = preferences.RetentionDays;
-        nvidia.IsChecked = preferences.NvidiaEnabled;
-        ApplyHardwareAcceleration(preferences.HardwareAcceleration);
-        cpu.SelectedIndex = Math.Max(0, Array.IndexOf(CpuValues, preferences.CpuSource));
-        power.SelectedIndex = Math.Max(0, Array.IndexOf(PowerValues, preferences.PowerSource));
-        logPath.Text = preferences.LogDirectory ?? "";
-        dataPath.Text = preferences.DataDirectory ?? "";
-        sensor.Text = preferences.CpuSensor ?? "";
-        haUrl.Text = preferences.HomeAssistantUrl ?? "";
-        haEntity.Text = preferences.HomeAssistantEntity ?? "";
-        collectionSnapshot = CollectionFingerprint();
-        powerSnapshot = PowerFingerprint();
+        LoadCollectorFields(DesktopServices.ReadSettings());
+        UpdateAppliedAppearance();
         foreach (var field in new[] { port.TextEditor, sample.TextEditor, days.TextEditor, logPath.TextEditor,
-            dataPath.TextEditor, sensor.TextEditor, haUrl.TextEditor, haEntity.TextEditor })
+            dataPath.TextEditor, sensor.TextEditor, xiaomiPoll.TextEditor, haUrl.TextEditor, haEntity.TextEditor })
             field.TextChanged += delegate { UpdateSaveControls(); };
         cpu.SelectionChanged += delegate { UpdateSaveControls(); };
         power.SelectionChanged += delegate { UpdateSaveControls(); };
@@ -279,6 +269,12 @@ internal sealed partial class MonitorDesktop : Window
                 VerticalAlignment = VerticalAlignment.Center };
             label.Children.Add(icon);
             label.Children.Add(new TextBlock { Text = PageNames[index], VerticalAlignment = VerticalAlignment.Center });
+            var dot = Text("•", 16, Accent);
+            dot.VerticalAlignment = VerticalAlignment.Center;
+            dot.Margin = new Thickness(8, 0, 0, 0);
+            dot.Visibility = Visibility.Collapsed;
+            pendingDots[index] = dot;
+            label.Children.Add(dot);
             var button = DesktopAppearance.Style(new Button { Content = label, Margin = new Thickness(0, 0, 0, NavigationMotion.RailItemGap) }, "RailButton");
             AutomationProperties.SetName(button, PageNames[index]);
             button.Click += delegate { SelectPage(destination); };
@@ -328,6 +324,34 @@ internal sealed partial class MonitorDesktop : Window
         if (destination == DesktopPage.Devices) RefreshIpv6();
     }
 
+    private void LoadCollectorFields(MonitorSettings preferences)
+    {
+        configuredPort = preferences.Port;
+        savedRevision = preferences.CollectorRevision;
+        port.Value = preferences.Port;
+        sample.Value = preferences.SampleSeconds;
+        days.Value = preferences.RetentionDays;
+        nvidia.IsChecked = preferences.NvidiaEnabled;
+        cpu.SelectedIndex = Math.Max(0, Array.IndexOf(CpuValues, preferences.CpuSource));
+        power.SelectedIndex = Math.Max(0, Array.IndexOf(PowerValues, preferences.PowerSource));
+        xiaomiPoll.Value = preferences.XiaomiPollSeconds;
+        logPath.Text = preferences.LogDirectory ?? "";
+        dataPath.Text = preferences.DataDirectory ?? "";
+        sensor.Text = preferences.CpuSensor ?? "";
+        haUrl.Text = preferences.HomeAssistantUrl ?? "";
+        haEntity.Text = preferences.HomeAssistantEntity ?? "";
+        collectionSnapshot = CollectionFingerprint();
+        powerSnapshot = PowerFingerprint();
+        UpdateSaveControls();
+    }
+
+    private void UpdateAppliedAppearance()
+    {
+        var applied = DesktopServices.AppliedSettings();
+        ApplyHardwareAcceleration(applied.HardwareAcceleration);
+        remotePreference.SelectedIndex = applied.RemotePreference == "tailscale" ? 1 : 0;
+    }
+
     private StackPanel BuildOverview()
     {
         var result = Page();
@@ -349,9 +373,19 @@ internal sealed partial class MonitorDesktop : Window
             if (!ConfirmRestart()) return;
             await RunAction("正在重启监控…", "监控已重启，已确认新采样。", delegate {
                 DesktopServices.RestartAndWait(DesktopServices.ReadSettings());
-            });
+            }, UpdateAppliedAppearance);
         };
-        Add(result, Card("重载设置", reloadDescription, restart));
+        Add(result, Card("应用已保存设置", reloadDescription, restart));
+        Add(result, Section("快捷入口"));
+        var pairing = ActionButton("配对设备");
+        pairing.Click += delegate { SelectPage(DesktopPage.Devices); };
+        var powerStatus = ActionButton("查看功耗");
+        powerStatus.Click += delegate
+        {
+            SelectPage(DesktopPage.Hardware);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => powerStatusCard.BringIntoView()));
+        };
+        Add(result, Card("设备与功耗", "管理已配对的浏览器或查看整机实测功耗。", Buttons(pairing, powerStatus)));
         return result;
     }
 
@@ -392,9 +426,67 @@ internal sealed partial class MonitorDesktop : Window
                 delegate { ApplyHardwareAcceleration(enabled); });
         };
         Add(result, Card("界面硬件加速", graphics, hardwareAcceleration));
+        Add(result, Section("备份与迁移"));
+        var includeHistory = new CheckBox { Content = "包含历史快照", Foreground = Ink, VerticalAlignment = VerticalAlignment.Center };
+        var export = ActionButton("导出备份", true);
+        export.Click += async delegate
+        {
+            if (working) return;
+            var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "Topaz 配置备份 (*.zip)|*.zip",
+                FileName = "Topaz-Backup-" + DateTime.Now.ToString("yyyyMMdd-HHmm"), AddExtension = true };
+            if (dialog.ShowDialog(this) != true) return;
+            bool history = includeHistory.IsChecked == true;
+            await RunAction("正在生成备份…", "备份已保存。", () => DesktopBackup.Export(dialog.FileName, history));
+        };
+        var import = ActionButton("预览并导入");
+        import.Click += async delegate
+        {
+            if (working) return;
+            var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Topaz 配置备份 (*.zip)|*.zip", CheckFileExists = true };
+            if (dialog.ShowDialog(this) != true) return;
+            try
+            {
+                bool hasHistory;
+                var incoming = DesktopBackup.Preview(dialog.FileName, out hasHistory);
+                if (!ConfirmImport(incoming, hasHistory ? " 历史快照可在下一步合并。" : "")) return;
+                bool mergeHistory = hasHistory && MessageBox.Show(this, "将历史合并到当前已应用的数据目录？相同记录保留本机版本。",
+                    "历史快照", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+                var destination = DesktopServices.AppliedSettings();
+                if (await RunAction("正在导入…", "已导入为草稿。在概览应用后生效。", delegate
+                {
+                    if (mergeHistory) DesktopBackup.RestoreHistory(dialog.FileName, destination);
+                    DesktopServices.SaveSettings(incoming);
+                })) LoadCollectorFields(incoming);
+            }
+            catch (Exception error) { ShowError(error); }
+        };
+        var previous = ActionButton("恢复上一份");
+        previous.Click += async delegate
+        {
+            if (working) return;
+            try
+            {
+                var settings = DesktopServices.PreviousSettings();
+                if (settings == null) { message.Text = "还没有已应用配置的备份。"; return; }
+                if (!ConfirmImport(settings, "")) return;
+                settings.CollectorRevision = Guid.NewGuid().ToString("N");
+                if (await RunAction("正在恢复草稿…", "上一份配置已恢复为草稿。", () => DesktopServices.SaveSettings(settings)))
+                    LoadCollectorFields(settings);
+            }
+            catch (Exception error) { ShowError(error); }
+        };
+        Add(result, Card("配置备份", "导出当前已应用设置，可选附带硬件、导出与验收记录。", Buttons(includeHistory, export)));
+        Add(result, Card("导入与恢复", "迁移后重新连接插座、证书与配对设备。", Buttons(import, previous)));
         return result;
     }
 
+    private bool ConfirmImport(MonitorSettings candidate, string extra)
+    {
+        var current = DesktopServices.ReadSettings();
+        return MessageBox.Show(this, "当前设置\n" + DesktopBackup.Describe(current) + "\n\n导入草稿\n" +
+            DesktopBackup.Describe(candidate) + "\n\n导入将替换尚未保存的设置。" + extra, "预览配置",
+            MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK;
+    }
     private StackPanel BuildCollection()
     {
         var result = Page();
@@ -414,7 +506,8 @@ internal sealed partial class MonitorDesktop : Window
 
     private string PowerFingerprint()
     {
-        return String.Join("\u001f", cpu.SelectedIndex.ToString(), sensor.Text, nvidia.IsChecked.ToString(), power.SelectedIndex.ToString(), haUrl.Text, haEntity.Text);
+        return String.Join("\u001f", cpu.SelectedIndex.ToString(), sensor.Text, nvidia.IsChecked.ToString(),
+            power.SelectedIndex.ToString(), xiaomiPoll.TextEditor.Text, haUrl.Text, haEntity.Text);
     }
 
     private void UpdateSaveControls()
@@ -423,6 +516,16 @@ internal sealed partial class MonitorDesktop : Window
         bool hardware = page == (int)DesktopPage.Hardware;
         bool settingsPage = collection || hardware;
         bool changed = collection ? collectionSnapshot != CollectionFingerprint() : hardware && powerSnapshot != PowerFingerprint();
+        bool pendingCollection = collectionSnapshot != null && collectionSnapshot != CollectionFingerprint();
+        bool pendingHardware = powerSnapshot != null && powerSnapshot != PowerFingerprint();
+        pendingDots[(int)DesktopPage.Collection].Visibility = pendingCollection ? Visibility.Visible : Visibility.Collapsed;
+        pendingDots[(int)DesktopPage.Hardware].Visibility = pendingHardware ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var item in new[] { DesktopPage.Collection, DesktopPage.Hardware })
+        {
+            int index = (int)item;
+            var pending = item == DesktopPage.Collection ? pendingCollection : pendingHardware;
+            AutomationProperties.SetName(navigation[index], PageNames[index] + (pending ? "，有未保存更改" : ""));
+        }
         saveSettings.Visibility = saveAndApply.Visibility = settingsPage ? Visibility.Visible : Visibility.Collapsed;
         saveSettings.IsEnabled = saveAndApply.IsEnabled = changed && !working;
     }
@@ -457,6 +560,7 @@ internal sealed partial class MonitorDesktop : Window
                 config.CpuSensor = sensor.Text.Trim();
                 config.NvidiaEnabled = nvidia.IsChecked == true;
                 config.PowerSource = PowerValues[power.SelectedIndex];
+                config.XiaomiPollSeconds = xiaomiPoll.Value;
                 config.HomeAssistantUrl = haUrl.Text.Trim();
                 config.HomeAssistantEntity = haEntity.Text.Trim();
             }
@@ -466,11 +570,11 @@ internal sealed partial class MonitorDesktop : Window
             string snapshot = editedPage == DesktopPage.Collection ? CollectionFingerprint() : PowerFingerprint();
             bool saved = false;
             await RunAction(apply ? "正在保存并重新启动…" : "正在保存设置…",
-                apply ? "设置已应用，已确认新采样。" : "设置已保存，重启监控后生效。", delegate {
+                apply ? "设置已应用，已确认新采样。" : "草稿已保存。请在概览应用设置。", delegate {
                     DesktopServices.SaveSettings(config);
                     saved = true;
                     if (apply) DesktopServices.RestartAndWait(config);
-                });
+                }, apply ? (Action)UpdateAppliedAppearance : null);
             if (!saved || closed) return;
             configuredPort = config.Port;
             savedRevision = config.CollectorRevision;
@@ -486,7 +590,18 @@ internal sealed partial class MonitorDesktop : Window
     {
         var result = Page();
         Add(result, Section("硬件采集"));
-        Add(result, Card("CPU 温度来源", "使用 HWiNFO 时，请启用传感器小工具上报。", cpu));
+        Add(result, Card("CPU 温度来源", "自动模式优先读取内置传感器。HWiNFO 需要开启小工具上报。", cpu));
+        var installCpu = ActionButton("启用或修复");
+        var disableCpu = ActionButton("停用内置检测");
+        var driverSite = ActionButton("获取 PawnIO");
+        installCpu.Click += async delegate { await RunAction("正在启用内置检测…", "内置检测已启用。", () => DesktopServices.ConfigureCpuTemperature(false)); };
+        disableCpu.Click += async delegate { await RunAction("正在停用内置检测…", "内置检测已停用。", () => DesktopServices.ConfigureCpuTemperature(true)); };
+        driverSite.Click += delegate { DesktopServices.Open("https://pawnio.eu/"); };
+        Add(result, Card("内置 CPU 温度检测", cpuReading, installCpu));
+        var probeOptions = new StackPanel();
+        Add(probeOptions, Card("硬件读取驱动", "首次使用需安装官方 PawnIO。", driverSite));
+        Add(probeOptions, Card("后台温度组件", "停用后，自动模式会尝试其他温度来源。", disableCpu));
+        Add(result, Disclosure("内置检测选项", probeOptions));
         Add(result, Card("CPU 传感器名称", "留空时自动选择。", sensor));
         Add(result, Card("GPU 采集", "读取利用率、温度、显存和 GPU 引擎。", nvidia));
         Add(result, Section("整机功耗"));
@@ -501,7 +616,14 @@ internal sealed partial class MonitorDesktop : Window
             message.Foreground = DesktopAppearance.Live;
             await RefreshStatus();
         };
-        Add(result, Card("米家智能插座", xiaomiStatus, scan));
+        var xiaomiFields = new StackPanel();
+        Add(xiaomiFields, Card("米家智能插座", xiaomiStatus, scan));
+        Add(xiaomiFields, Card("米家轮询间隔（秒）", "可设 1–60 秒，默认 3 秒。间隔过短可能增加超时。", xiaomiPoll));
+        Add(result, xiaomiFields);
+        var testPlug = ActionButton("刷新状态");
+        testPlug.Click += async delegate { await RefreshStatus(true); };
+        powerStatusCard = Card("功耗采集状态", powerReading, testPlug);
+        Add(result, powerStatusCard);
         var home = new StackPanel();
         Add(home, Card("服务地址", "例如 http://homeassistant.local:8123", haUrl));
         Add(home, Card("功率实体", "填写以 W 或 kW 上报的 sensor 实体。", haEntity));
@@ -514,8 +636,14 @@ internal sealed partial class MonitorDesktop : Window
         };
         Add(home, Card("凭据存储", "切换电脑或 Windows 账户后需重新填写。", saveHa));
         var homeSettings = Disclosure("Home Assistant 设置", home);
-        homeSettings.IsExpanded = power.SelectedIndex == 2;
-        power.SelectionChanged += delegate { if (power.SelectedIndex == 2) homeSettings.IsExpanded = true; };
+        Action showProvider = delegate
+        {
+            xiaomiFields.Visibility = power.SelectedIndex <= 1 ? Visibility.Visible : Visibility.Collapsed;
+            homeSettings.IsExpanded = power.SelectedIndex == 2;
+            homeSettings.Visibility = power.SelectedIndex == 0 || power.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        };
+        showProvider();
+        power.SelectionChanged += delegate { showProvider(); };
         Add(result, homeSettings);
         return result;
     }
@@ -757,7 +885,7 @@ internal sealed partial class MonitorDesktop : Window
         monitoring.IsChecked = running || starting;
         bool canManage = !working && !freshStatusRequired && !statusReadFailed && status != null;
         monitoring.IsEnabled = canManage && (monitoring.IsChecked == true || (status.NodeAvailable && !status.PortInUse));
-        restart.IsEnabled = canManage && running;
+        restart.IsEnabled = canManage && (running || DesktopServices.HasDraft);
         UpdateSaveControls();
         hardwareAcceleration.IsEnabled = !working && !forceSoftware;
         open.IsEnabled = running;
@@ -775,7 +903,7 @@ internal sealed partial class MonitorDesktop : Window
         bool portChanged = running && status.ActivePort != status.DesiredPort;
         reloadDescription.Text = portChanged ? "当前端口 " + status.ActivePort + " · 已保存 " + status.DesiredPort
             + "。应用后请核对 Tailscale 转发。"
-            : running && health != null && !String.Equals(health.Revision, savedRevision, StringComparison.Ordinal)
+            : DesktopServices.HasDraft || (running && health != null && !String.Equals(health.Revision, savedRevision, StringComparison.Ordinal))
             ? "有设置待生效。重启监控后将检查新采样。" : "重启监控以应用已保存的采集和功耗设置。";
         if (status != null)
         {
@@ -796,6 +924,8 @@ internal sealed partial class MonitorDesktop : Window
             : SensorLine("CPU 温度", "Cpu", "°C") + Environment.NewLine
             + SensorLine("GPU 温度", "Gpu", "°C") + Environment.NewLine
             + SensorLine("整机功耗", "Power", "W");
+        cpuReading.Text = health == null ? "等待后台采集" : SensorLine("当前读数", "Cpu", "°C");
+        powerReading.Text = health == null ? "等待后台采集" : SensorLine("当前读数", "Power", "W");
     }
 
     private static string DescribeDirectStatus(CollectorHealth health)
@@ -841,9 +971,29 @@ internal sealed partial class MonitorDesktop : Window
     {
         SensorReading reading;
         if (health.Sensors == null || !health.Sensors.TryGetValue(key, out reading) || !reading.Enabled) return label + " · 未启用";
-        if (!reading.Value.HasValue) return label + " · 等待读数";
-        return String.Format("{0} · {1:0.#} {2} · {3} · {4}{5}", label, reading.Value.Value, unit,
-            reading.Source, FormatStamp(reading.At), reading.Fresh ? "" : "（上次成功）");
+        string issue = reading.Error == null ? "" : " · " + SensorIssue(reading.Error)
+            + (reading.Code.HasValue ? " (" + reading.Code.Value + ")" : "")
+            + " · 连续 " + reading.Failures + " 次";
+        if (!reading.Value.HasValue) return label + " · 等待读数" + issue;
+        return String.Format("{0} · {1:0.#} {2} · {3} · {4}{5}{6}", label, reading.Value.Value, unit,
+            reading.Source, FormatStamp(reading.At), reading.Fresh ? "" : "（上次成功）", issue);
+    }
+
+    private static string SensorIssue(string error)
+    {
+        switch (error)
+        {
+            case "hello_timeout": return "握手超时";
+            case "read_timeout": return "读数超时";
+            case "hello_network":
+            case "read_network":
+            case "connection": return "网络连接失败";
+            case "credential":
+            case "authentication": return "凭据验证失败";
+            case "device_changed": return "设备地址已变化";
+            case "device_reply": return "设备拒绝查询";
+            default: return "暂时读不到功率";
+        }
     }
 
     internal Task TrayChange(bool running)
@@ -856,6 +1006,18 @@ internal sealed partial class MonitorDesktop : Window
         message.Text = "操作未完成";
         message.Foreground = Accent;
         MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+        var setting = error as CollectorSettingException;
+        if (setting == null) return;
+        var inputs = new System.Collections.Generic.Dictionary<string, TextBox> {
+            { "port", port.TextEditor }, { "log", logPath.TextEditor }, { "data", dataPath.TextEditor },
+            { "haUrl", haUrl.TextEditor }, { "haEntity", haEntity.TextEditor }
+        };
+        TextBox field;
+        if (!inputs.TryGetValue(setting.Field, out field)) return;
+        var target = setting.Field.StartsWith("ha", StringComparison.Ordinal) ? DesktopPage.Hardware : DesktopPage.Collection;
+        SelectPage(target);
+        if (target == DesktopPage.Hardware && power.SelectedIndex != 2) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => { field.BringIntoView(); field.Focus(); field.SelectAll(); }));
     }
 
     private void OpenTarget(string target)
@@ -925,7 +1087,7 @@ internal sealed partial class MonitorDesktop : Window
         };
     }
 
-    private static WrapPanel Buttons(params Button[] children)
+    private static WrapPanel Buttons(params FrameworkElement[] children)
     {
         var buttons = new WrapPanel();
         foreach (var child in children)

@@ -37,7 +37,7 @@ internal sealed partial class MonitorDesktop
 
     private void AddIpv6Settings(StackPanel result)
     {
-        int preferred = DesktopServices.ReadSettings().RemotePreference == "tailscale" ? 1 : 0;
+        int preferred = DesktopServices.AppliedSettings().RemotePreference == "tailscale" ? 1 : 0;
         remotePreference.SelectedIndex = preferred;
         remotePreference.SelectionChanged += delegate
         {

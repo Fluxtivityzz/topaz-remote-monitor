@@ -12,9 +12,9 @@ import { remoteAuth, remoteError, remoteToken } from './remote-auth.mjs';
 
 const dashboardReads = new Set(['/api/status', '/api/history', '/api/preview', '/api/preview/frames',
   '/api/preview/buffer', '/api/preview/details', '/api/preview/smooth', '/api/preview/bookmarks',
-  '/api/preview/media', '/api/preview/audio']);
-const dashboardWrites = new Set(['/api/exports/visibility', '/api/preview/bookmarks']);
-const media = new Set(['/api/preview/media', '/api/preview/audio']);
+  '/api/preview/media', '/api/preview/audio', '/api/preview/thumbnail', '/api/exports/review']);
+const dashboardWrites = new Set(['/api/exports/visibility', '/api/preview/bookmarks', '/api/exports/review']);
+const media = new Set(['/api/preview/media', '/api/preview/audio', '/api/preview/thumbnail']);
 const publicAuth = new Map([
   ['/remote/pair', 'requestPair'], ['/remote/pair-status', 'pairStatus'], ['/remote/challenge', 'issueChallenge'],
 ]);
@@ -248,7 +248,7 @@ export function remoteAccess({ root, dataDir, db, port, assets, dashboard, legac
       if (readable && assets.has(path)) return dashboard(req, res, url, true);
       const allowedRead = readable && dashboardReads.has(path);
       const allowedWrite = req.method === 'POST' && dashboardWrites.has(path);
-      const operational = req.method === 'POST' && (path === '/api/preview/smooth' || path === '/api/preview/route');
+      const operational = req.method === 'POST' && ['/api/preview/smooth', '/api/preview/route', '/api/preview/view'].includes(path);
       if (!allowedRead && !allowedWrite && !operational) return reply(res, 404);
       if (!device) {
         if (!allowRequest(req, 'unauthorized')) return reply(res, 429, { error: 'rate_limited' });

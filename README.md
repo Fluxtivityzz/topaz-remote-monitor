@@ -7,7 +7,7 @@
 <p><strong>看导出进度、查硬件负载、对比已渲染的原画。</strong><br>在 Windows 主机上采集，从电脑或手机浏览器查看 Topaz Video 任务。</p>
 
 <p>
-  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/tag/v0.3.0"><img alt="版本 v0.3.0" src="https://img.shields.io/badge/Release-v0.3.0-e9a27f?style=flat-square"></a>
+  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/tag/v0.4.0"><img alt="版本 v0.4.0" src="https://img.shields.io/badge/Release-v0.4.0-e9a27f?style=flat-square"></a>
   <img alt="Windows 10 和 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-367fc3?style=flat-square">
   <img alt="IPv6 浏览器配对" src="https://img.shields.io/badge/IPv6-Browser%20pairing-7664bc?style=flat-square">
   <img alt="Tailscale 私有访问" src="https://img.shields.io/badge/Tailscale-Private%20access-428b76?style=flat-square">
@@ -16,6 +16,7 @@
 <p>
   <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/latest/download/Topaz-Remote-Monitor-Windows-x64.zip"><strong>下载 Windows x64</strong></a>
   &nbsp;·&nbsp; <a href="#快速开始">快速开始</a>
+  &nbsp;·&nbsp; <a href="#成片验收与备份迁移">成片验收与备份迁移</a>
   &nbsp;·&nbsp; <a href="#远程访问">远程访问</a>
   &nbsp;·&nbsp; <a href="docs/guide.md">部署指南</a>
 </p>
@@ -42,17 +43,22 @@
 | 模块 | 能做什么 |
 | :--- | :--- |
 | **导出进度** | 按已完成帧数和总帧数显示进度，查看近期速度和预计剩余时间。支持识别 Starlight Precise 和 Aion 的进度日志。 |
-| **硬件与功耗** | 查看 CPU、GPU 引擎、显存和温度，默认保留 7 天采样。可接入米家智能插座 3 或 Home Assistant 记录整机功率和耗电量。 |
+| **硬件与功耗** | 查看 CPU 温度、GPU 引擎、显存和硬件历史，默认保留 7 天。支持内置 CPU 温度检测，或使用 HWiNFO 等读数来源。米家智能插座 3 支持扫码接入、掉线恢复和 1–60 秒轮询，默认 3 秒。也可接入 Home Assistant。 |
 | **渲染中对比** | 按住看原片、拖动分割线、逐帧切换。支持缩放、放大镜和暂停帧差异热图。 |
-| **任务回顾** | 查看导出时间线、停顿摘要和成片验收报告。可添加书签、恢复上次观看位置、分享私有定位链接或移除试跑记录。 |
-| **桌面管理** | 在 Windows 客户端配置采集、远程访问和设备权限。关闭窗口后留在托盘，可选登录自启和导出通知。 |
+| **任务回顾** | 查看导出时间线、停顿摘要和成片验收报告。可记录待检查的片段、添加书签、恢复上次观看位置，或移除试跑记录。 |
+| **桌面管理** | 在 Windows 客户端管理采集、远程设备和配置迁移。保存的采集设置可稍后应用，启动验证失败时自动恢复上一份配置。关闭窗口后收进托盘，可选登录自启和导出通知。 |
 
 ## 快速开始
 
 1. 下载 **Topaz-Remote-Monitor-Windows-x64.zip**，完整解压到当前账户可写的目录。包内已包含 Node.js。[下载发布包](https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/latest/download/Topaz-Remote-Monitor-Windows-x64.zip)
 2. 双击 **Topaz Monitor.exe**。在「采集与历史」检查 Topaz 日志目录，默认是 `%APPDATA%\Topaz Labs LLC\Topaz Video\logs`。
 3. 在「概览」开启「后台监控」，点「打开本机网页」。默认地址为 [127.0.0.1:8765](http://127.0.0.1:8765/)。
-4. 需要异地访问时，按下节配置域名 IPv6 或 Tailscale。需要登录后自动采集时，在「应用设置」开启「登录后自动启动」。
+4. 需要异地访问时，按 [远程访问](#远程访问) 配置域名 IPv6 或 Tailscale。需要登录后自动采集时，在「应用设置」开启「登录后自动启动」。
+
+## 成片验收与备份迁移
+
+- **成片验收工作单**。在「最近导出」打开已完成任务的「详情」，从书签或手动时间段添加待检查项。每项可写备注、查看按需生成的缩略图、跳到原画对比并标记已确认。工作单可导出为文本，也可在已授权的远程网页复制定位链接。[查看操作说明](docs/guide.md#查看进度和硬件)
+- **配置备份迁移**。在 Windows「应用设置 → 备份与迁移」导出配置，可同时保存一份历史快照。导入时先预览差异，再按需合并历史并应用配置。换电脑后，在新主机重新配置插座凭据、HTTPS 证书和设备配对。[查看迁移步骤](docs/guide.md#备份与迁移)
 
 ## 远程访问
 

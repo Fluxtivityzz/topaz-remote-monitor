@@ -31,6 +31,7 @@ test('pairing, proof of key possession, renewal, expiration and revocation', () 
   const invite = auth.beginPair(origin);
   auth.cancelPair(old.invite);
   const record = auth.requestPair(origin, { ...invite, ...key, name: 'Mac' });
+  assert.deepEqual(auth.requestPair(origin, { ...invite, ...key, name: 'Mac' }), record);
   assert.match(record.code, /^\d{6}$/);
   assert.throws(() => auth.requestPair(origin, { ...invite, ...key, name: 'Other' }), { code: 'pairing_used' });
   assert.throws(() => auth.issueChallenge(origin, record), { code: 'unpaired' });

@@ -28,6 +28,7 @@ export function readMonitorSettings(root, env = process.env) {
     cpuSensor: typeof saved.CpuSensor === 'string' ? saved.CpuSensor.trim() : '',
     nvidiaEnabled: saved.NvidiaEnabled !== false,
     powerSource: saved.PowerSource ?? 'auto',
+    xiaomiPollMs: 1000 * integer(saved.XiaomiPollSeconds, 3, 1, 60, 'Xiaomi polling interval'),
     haUrl: env.TOPAZ_HA_URL || saved.HomeAssistantUrl,
     haEntity: env.TOPAZ_HA_POWER_ENTITY || saved.HomeAssistantEntity,
   };

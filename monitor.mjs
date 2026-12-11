@@ -1,11 +1,12 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { setImmediate as yieldHistory } from 'node:timers/promises';
 import { cpus, freemem, totalmem } from 'node:os';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ExportLog, publicJob } from './topaz-log.mjs';
@@ -37,16 +38,17 @@ if (logOutput) {
   process.on('uncaughtExceptionMonitor', error => console.error(error.stack ?? error));
 }
 const { logDir, dataDir, port, revision, retentionDays, sampleMs, cpuSource, cpuSensor, nvidiaEnabled,
-  powerSource, haUrl, haEntity } = readMonitorSettings(root);
+  powerSource, xiaomiPollMs, haUrl, haEntity } = readMonitorSettings(root);
 const historyMs = retentionDays * 24 * 60 * 60_000;
-const powerPollMs = 15_000;
+const haPollMs = 15_000;
+const xiaomiHoldMs = Math.max(15_000, xiaomiPollMs + 5_000);
 const powerGapMs = Math.max(20_000, sampleMs * 2 + 5_000);
 const progressAlertMs = 3 * 60_000;
 const phaseAlertMs = 10 * 60_000;
 const desktopAlertWindowMs = 2 * 60_000;
-const powerAlertMs = Math.max(60_000, 2 * sampleMs + powerPollMs);
+const powerAlertMs = Math.max(60_000, 2 * sampleMs + haPollMs);
 const xiaomiConfig = join(dataDir, 'xiaomi-plug.credential.xml');
-const readXiaomiPlug = xiaomiPlugReader(xiaomiConfig);
+const readXiaomiPlug = xiaomiPlugReader(xiaomiConfig, join(dataDir, 'xiaomi-plug-address.json'));
 const readHomeAssistantCredential = windowsCredentialReader(join(dataDir, 'home-assistant.credential.xml'));
 const run = promisify(execFile);
 const runOptions = { windowsHide: true, timeout: 4500 };
@@ -74,10 +76,8 @@ let windowsGpuSample = null;
 let nextGpuCollectorRetry = 0;
 let nvidiaWorker, nextNvidiaStart = 0, nvidiaRead = 0, instantNvidiaFallback = false;
 const nvidiaReadings = new Map();
-let systemPower = null;
-let systemPowerTime = 0;
 let powerTrackingSince = null;
-let lastPowerAt = null;
+let powerFailures = 0;
 const startedAt = Date.now();
 const sensors = { cpu: null, gpu: null, power: null };
 
@@ -85,6 +85,9 @@ mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(join(dataDir, 'monitor.sqlite'));
 db.exec(`
   PRAGMA journal_mode = WAL;
+  CREATE TABLE IF NOT EXISTS meter (time INTEGER PRIMARY KEY, watts REAL, gap_ms INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS export_media (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, value TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS export_media_updated ON export_media(updated);
   CREATE TABLE IF NOT EXISTS hardware (time INTEGER PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, value TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS exports_updated ON exports(updated);
@@ -101,11 +104,24 @@ db.exec(`
     PRIMARY KEY (id, started)
   );
   CREATE TABLE IF NOT EXISTS export_log_aliases (identity TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+  CREATE TABLE IF NOT EXISTS export_reviews (
+    id TEXT NOT NULL, started INTEGER NOT NULL, item TEXT NOT NULL,
+    from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, updated INTEGER NOT NULL,
+    PRIMARY KEY (id, started, item)
+  );
+  CREATE INDEX IF NOT EXISTS export_reviews_updated ON export_reviews(updated);
   CREATE TABLE IF NOT EXISTS export_bookmarks (
     id TEXT NOT NULL, started INTEGER NOT NULL, at INTEGER NOT NULL, note TEXT NOT NULL, updated INTEGER NOT NULL,
     PRIMARY KEY (id, started, at)
   );
 `);
+const addMeter = db.prepare('INSERT OR REPLACE INTO meter VALUES (?, ?, ?)');
+const deleteMeter = db.prepare('DELETE FROM meter WHERE time < ?');
+const deleteMedia = db.prepare('DELETE FROM export_media WHERE updated < ?');
+const getMedia = db.prepare('SELECT value FROM export_media WHERE id = ? AND updated >= ?');
+const addMedia = db.prepare('INSERT OR IGNORE INTO export_media VALUES (?, ?, ?)');
+const removeMedia = db.prepare('DELETE FROM export_media WHERE id = ?');
+const mediaJobs = new Map();
 const addHardware = db.prepare('INSERT OR REPLACE INTO hardware VALUES (?, ?)');
 const addExport = db.prepare(`INSERT INTO exports VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET
   updated = excluded.updated, value = excluded.value
@@ -151,7 +167,31 @@ const removeExportSpeed = db.prepare('DELETE FROM export_speed WHERE id = ?');
 const removeExportFrames = db.prepare('DELETE FROM export_frames WHERE id = ?');
 const getHardware = db.prepare('SELECT value FROM hardware WHERE time >= ? AND time <= ? ORDER BY time');
 const getHistoryBatch = db.prepare('SELECT time, value FROM hardware WHERE time >= ? AND time <= ? ORDER BY time LIMIT 256');
-const getWallPower = db.prepare("SELECT time, json_extract(value, '$.wallPower') AS watts FROM hardware WHERE time >= ? AND time <= ? ORDER BY time");
+const firstMeter = db.prepare('SELECT min(time) AS time FROM meter');
+const meterHistory = db.prepare('SELECT * FROM meter WHERE time BETWEEN ? AND ? ORDER BY time LIMIT 512');
+const getWallPower = db.prepare("SELECT time, json_extract(value, '$.wallPower') AS watts FROM hardware WHERE time BETWEEN ? AND ? ORDER BY time LIMIT 512");
+function* powerHistory(start, end) {
+  const first = firstMeter.get().time ?? Infinity;
+  const legacyEnd = Math.min(end, first === Infinity ? end : first - 1);
+  let legacyCursor = start;
+  while (legacyCursor <= legacyEnd) {
+    const batch = getWallPower.all(legacyCursor, legacyEnd);
+    if (!batch.length) break;
+    yield* batch;
+    legacyCursor = batch.at(-1).time + 1;
+  }
+  yield* meterReadings(Math.max(start, first), end);
+}
+
+function* meterReadings(start, end) {
+  let cursor = start;
+  while (cursor <= end) {
+    const rows = meterHistory.all(cursor, end);
+    if (!rows.length) break;
+    yield* rows;
+    cursor = rows.at(-1).time + 1;
+  }
+}
 const addSpeed = db.prepare('INSERT OR REPLACE INTO export_speed VALUES (?, ?, ?)');
 const getSpeed = db.prepare('SELECT time, fps FROM export_speed WHERE id = ? AND time >= ? AND time <= ? ORDER BY time');
 const deleteSpeed = db.prepare('DELETE FROM export_speed WHERE time < ?');
@@ -162,6 +202,12 @@ const readBookmarks = db.prepare('SELECT at, note FROM export_bookmarks WHERE id
 const writeBookmark = db.prepare('INSERT OR REPLACE INTO export_bookmarks VALUES (?, ?, ?, ?, ?)');
 const removeBookmark = db.prepare('DELETE FROM export_bookmarks WHERE id = ? AND started = ? AND at = ?');
 const removeJobBookmarks = db.prepare('DELETE FROM export_bookmarks WHERE id = ? AND started = ?');
+const readReview = db.prepare('SELECT item, from_ms AS start, to_ms AS end, note, done FROM export_reviews WHERE id = ? AND started = ? ORDER BY from_ms, item LIMIT 32');
+const insertReview = db.prepare('INSERT INTO export_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+const editReview = db.prepare('UPDATE export_reviews SET from_ms = ?, to_ms = ?, note = ?, done = ?, updated = ? WHERE id = ? AND started = ? AND item = ?');
+const deleteReview = db.prepare('DELETE FROM export_reviews WHERE id = ? AND started = ? AND item = ?');
+const clearReview = db.prepare('DELETE FROM export_reviews WHERE id = ? AND started = ?');
+const expireReviews = db.prepare('DELETE FROM export_reviews WHERE updated < ? AND NOT EXISTS (SELECT 1 FROM exports WHERE exports.id = export_reviews.id)');
 const expireBookmarks = db.prepare('DELETE FROM export_bookmarks WHERE updated < ?');
 
 function exportId(identity, job, line) {
@@ -187,10 +233,42 @@ function isCurrent(job, now) {
   return !job.ended && now - job.updated < (job.stage ? 15 * 60_000 : 90_000);
 }
 
+function mediaIdentity(path) {
+  if (!/^[a-z]:[\\/]/i.test(path ?? '') || /[<>|*?]/.test(path)) return null;
+  const file = win32.normalize(path);
+  try {
+    const stat = statSync(file);
+    return stat.isFile() && stat.size > 0 ? [file, stat.dev, stat.ino, stat.birthtimeMs, stat.size, stat.mtimeMs] : null;
+  } catch { return null; }
+}
+
+function rememberMedia(job) {
+  if (job.status !== 'completed' || !job.durationMs || !job.totalFrames) return;
+  const source = mediaIdentity(job.input);
+  const output = [job.finalOutput, job.output].map(mediaIdentity).find(item => item && item[5] >= job.started - 1500);
+  if (!source || !output || source[0] === output[0]) return;
+  const { inputAudio, sourceOffset, durationMs, totalFrames, specs, hdrColor, smoothUnsupported, started, updated, ended } = job;
+  addMedia.run(job.id, updated, JSON.stringify({ source, output, inputAudio, sourceOffset, durationMs, totalFrames,
+    specs, hdrColor, smoothUnsupported, started, updated, ended }));
+}
+
 function viewableJob(id, now = Date.now()) {
-  const job = render.jobs.get(id);
-  if (!job || (!isCurrent(job, now) && removalFor.get(id, job.started))) return null;
-  return job;
+  const live = render.jobs.get(id);
+  if (live && (!live.ended || live.status !== 'completed')) return !isCurrent(live, now) && removalFor.get(id, live.started) ? null : live;
+  if (!id || id.length > 256) return null;
+  const row = getMedia.get(id, now - historyMs);
+  if (!row) return live && !removalFor.get(id, live.started) ? live : null;
+  let record = mediaJobs.get(id);
+  if (!record || record.value !== row.value) {
+    const { source, output, ...metadata } = JSON.parse(row.value);
+    const job = { id, ...metadata, status: 'completed', input: source[0], output: output[0] };
+    record = { value: row.value, job, source, output };
+    if (mediaJobs.size >= 128) mediaJobs.delete(mediaJobs.keys().next().value);
+    mediaJobs.set(id, record);
+  }
+  if (removalFor.get(id, record.job.started)) return null;
+  const valid = [record.source, record.output].every(item => JSON.stringify(mediaIdentity(item[0])) === JSON.stringify(item));
+  return valid ? record.job : null;
 }
 
 function clearHistoryCache() {
@@ -208,11 +286,55 @@ function settleRemovals(now, due) {
     removeExportSpeed.run(id);
     removeExportFrames.run(id);
     removeJobBookmarks.run(id, started);
+    removeMedia.run(id);
+    clearReview.run(id, started);
+    mediaJobs.delete(id);
     finishRemoval.run(id, started);
     if (ended) extendRemoval.run(id, started, updated);
     changed = true;
   }
   if (changed) clearHistoryCache();
+}
+
+async function reviewResponse(req, res, url) {
+  const id = url.searchParams.get('job');
+  if (!id || id.length > 256 || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin'))
+    return res.writeHead(403).end();
+  let change;
+  if (req.method === 'POST') {
+    if (req.headers['content-type']?.split(';')[0] !== 'application/json') return res.writeHead(403).end();
+    let bytes = 0;
+    const parts = [];
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      if ((bytes += chunk.length) > 2048) {
+        req.resume();
+        return res.writeHead(413, { Connection: 'close' }).end();
+      }
+      parts.push(chunk);
+    }
+    try { change = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { return res.writeHead(400).end(); }
+    if (!change || !['add', 'update', 'remove'].includes(change.action) ||
+        (change.action !== 'add' && !/^[a-f0-9-]{36}$/.test(change.item ?? ''))) return res.writeHead(400).end();
+  }
+  const now = Date.now();
+  const row = getExport.get(id, now - historyMs);
+  const record = row && JSON.parse(row.value);
+  if (record?.status !== 'completed' || !Number.isFinite(record.durationMs) || record.durationMs <= 0)
+    return res.writeHead(404).end();
+  if (change?.action === 'remove') deleteReview.run(id, record.started, change.item);
+  else if (change) {
+    const { start, end, note, done } = change;
+    if (![start, end].every(Number.isSafeInteger) || start < 0 || end < start || end > Math.ceil(record.durationMs) ||
+        typeof note !== 'string' || !note.trim() || note.trim().length > 240 || typeof done !== 'boolean') return res.writeHead(400).end();
+    if (change.action === 'add') {
+      if (readReview.all(id, record.started).length >= 32) return res.writeHead(409).end();
+      insertReview.run(id, record.started, randomUUID(), start, end, note.trim(), Number(done), now);
+    } else if (!editReview.run(start, end, note.trim(), Number(done), now, id, record.started, change.item).changes) {
+      return res.writeHead(404).end();
+    }
+  }
+  return res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+    .end(req.method === 'HEAD' ? undefined : JSON.stringify(readReview.all(id, record.started)));
 }
 
 async function bookmarksResponse(req, res, url) {
@@ -414,7 +536,10 @@ function persistLogBatch(now, cutoff) {
     transaction(() => {
       for (const job of render.dirty) {
         if (job.updated < cutoff) continue;
-        if (!removedPermanently(job, now)) addExport.run(job.id, job.updated, JSON.stringify(publicJob(job, now)));
+        if (!removedPermanently(job, now)) {
+          addExport.run(job.id, job.updated, JSON.stringify(publicJob(job, now)));
+          rememberMedia(job);
+        }
         else if (job.ended) extendRemoval.run(job.id, job.started, job.updated);
       }
       for (const { id, time, fps } of render.speedSamples) {
@@ -564,9 +689,13 @@ function cpuTemperature() {
     child.stdout.unref();
     createInterface({ input: child.stdout }).on('line', line => {
       cpuTempRead = Date.now();
-      const [value, provider] = line.trim().split(' ');
+      const [value, provider, measuredAt] = line.trim().split(' ');
       lastCpuTemp = number(value);
-      if (lastCpuTemp !== null) sensors.cpu = { at: cpuTempRead, value: lastCpuTemp, source: provider === 'libre' ? 'Libre Hardware Monitor' : 'HWiNFO' };
+      if (lastCpuTemp !== null) sensors.cpu = {
+        at: Number(measuredAt) || cpuTempRead,
+        value: lastCpuTemp,
+        source: provider === 'builtin' ? '内置检测' : provider === 'libre' ? 'Libre Hardware Monitor' : 'HWiNFO',
+      };
     });
     child.on('error', error => console.error('CPU temperature:', error.code ?? 'worker error'));
     child.once('close', () => {
@@ -575,7 +704,7 @@ function cpuTemperature() {
       nextCpuRetry = Date.now() + 10_000;
     });
   }
-  return now - cpuTempRead < 40_000 ? lastCpuTemp : null;
+  return now - sensors.cpu?.at < 40_000 ? lastCpuTemp : null;
 }
 
 function systemPowerProvider() {
@@ -584,30 +713,12 @@ function systemPowerProvider() {
   return haUrl && /^sensor\.[a-z0-9_]+$/.test(haEntity ?? '') ? 'homeAssistant' : null;
 }
 
-async function readSystemPower() {
-  const provider = systemPowerProvider();
-  if (!provider) {
-    powerTrackingSince = lastPowerAt = systemPower = null;
-    systemPowerTime = 0;
-    return null;
-  }
-  powerTrackingSince ??= Date.now();
-  if (Date.now() - systemPowerTime < powerPollMs) return systemPower;
-  systemPowerTime = Date.now();
-  systemPower = null;
-  if (provider === 'xiaomi') {
-    systemPower = await readXiaomiPlug();
-    if (Number.isFinite(systemPower)) {
-      lastPowerAt = Date.now();
-      sensors.power = { at: lastPowerAt, value: systemPower, source: '米家' };
-    }
-    return systemPower;
-  }
+async function readHomeAssistantPower() {
   try {
     const haToken = process.env.TOPAZ_HA_TOKEN || (await readHomeAssistantCredential())?.password;
-    if (!haToken) return null;
+    if (!haToken) return { error: 'credential' };
     const url = new URL(`api/states/${haEntity}`, `${haUrl.replace(/\/+$/, '')}/`);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return { error: 'configuration' };
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${haToken}` },
       redirect: 'error',
@@ -615,23 +726,68 @@ async function readSystemPower() {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      return null;
+      return { error: 'http', code: response.status };
     }
     const { state, attributes } = await response.json();
     const unit = attributes?.unit_of_measurement;
     const value = typeof state === 'string' ? number(state.trim()) : null;
     if (value !== null && (unit === 'W' || unit === 'kW')) {
       const watts = value * (unit === 'kW' ? 1000 : 1);
-      if (Number.isFinite(watts) && watts >= 0) {
-        systemPower = watts;
-        lastPowerAt = Date.now();
-        sensors.power = { at: lastPowerAt, value: watts, source: 'Home Assistant' };
-      }
+      if (Number.isFinite(watts) && watts >= 0) return { watts };
     }
+    return { error: 'invalid_power' };
   } catch {
-    // An unreachable meter leaves a gap without affecting other sensors.
+    return { error: 'connection' };
   }
-  return systemPower;
+}
+
+async function pollPower() {
+  const provider = systemPowerProvider();
+  if (!provider) {
+    sensors.power = null;
+    powerTrackingSince = null;
+    powerFailures = 0;
+    if (powerSource !== 'off') setTimeout(pollPower, haPollMs).unref();
+    return;
+  }
+  const started = performance.now();
+  powerTrackingSince ??= Date.now();
+  const source = provider === 'xiaomi' ? '米家' : 'Home Assistant';
+  const previous = sensors.power?.source === source ? sensors.power : null;
+  if (!previous) powerFailures = 0;
+  let result;
+  try {
+    result = await (provider === 'xiaomi' ? readXiaomiPlug() : readHomeAssistantPower());
+  } catch {
+    result = { error: 'worker' };
+  }
+  const attemptedAt = Date.now();
+  if (result.error) {
+    powerFailures++;
+    if (powerFailures === 3 || (powerFailures > 3 && previous?.error !== result.error))
+      console.error('Power meter unavailable:', source, result.error, result.code ?? '');
+    sensors.power = { ...previous, source, attemptedAt, error: result.error, code: result.code, failures: powerFailures };
+  } else {
+    if (result.recovered || powerFailures >= 3) console.log('Power meter recovered:', source, result.recovered ? 'LAN address rediscovered' : '');
+    powerFailures = 0;
+    sensors.power = { source, attemptedAt, at: attemptedAt, value: result.watts, failures: 0 };
+  }
+  // Preserve one timestamp per measurement, including the beginning of an outage.
+  if (!result.error || !previous?.error) {
+    const gap = 2 * (provider === 'xiaomi' ? xiaomiPollMs : haPollMs) + 5000;
+    try { addMeter.run(attemptedAt, result.error ? null : result.watts, gap); }
+    catch (error) { logProblem('Power meter history', error); }
+  }
+  const interval = provider !== 'xiaomi' ? haPollMs : powerFailures === 1 ? 450
+    : powerFailures >= 3 ? Math.max(6_000, xiaomiPollMs) : xiaomiPollMs;
+  const delay = powerFailures === 1 && provider === 'xiaomi' ? interval : Math.max(250, interval - (performance.now() - started));
+  setTimeout(pollPower, delay).unref();
+}
+
+function livePower(now = Date.now()) {
+  const { at, value, error } = sensors.power ?? {};
+  const maximumAge = sensors.power?.source === 'Home Assistant' ? 2 * haPollMs : xiaomiHoldMs;
+  return { watts: at && now - at < maximumAge ? value : null, at: at ?? null, stale: Boolean(error) };
 }
 
 async function sampleHardware() {
@@ -642,16 +798,16 @@ async function sampleHardware() {
     const readings = await Promise.allSettled([
       nvidiaEnabled ? gpuStats() : [],
       cpuSource !== 'off' ? cpuTemperature() : null,
-      readSystemPower(),
     ]);
     for (const reading of readings) if (reading.status === 'rejected') logProblem('Sensor sample', reading.reason);
     const gpus = readings[0].value ?? [];
     const cpuTemp = readings[1].value ?? null;
-    const wallPower = readings[2].value ?? null;
+    const wallPower = null;
     const temperatures = gpus.map(gpu => gpu.temperature).filter(Number.isFinite);
     if (temperatures.length) sensors.gpu = { at: Date.now(), value: Math.max(...temperatures), source: 'NVIDIA' };
-    hardware = { time: Date.now(), cpu, cpuTemp, memory, gpus, wallPower };
-    addHardware.run(hardware.time, JSON.stringify(hardware));
+    const next = { time: Date.now(), cpu, cpuTemp, memory, gpus, wallPower };
+    addHardware.run(next.time, JSON.stringify(next));
+    hardware = next;
   } catch (error) {
     logProblem('Hardware sample', error);
   } finally {
@@ -661,13 +817,18 @@ async function sampleHardware() {
 }
 
 function prune() {
+  // Verify the candidate collector before applying a shorter retention policy.
+  if (existsSync(join(root, 'data', 'settings.rollback.json'))) return;
   const cutoff = Date.now() - historyMs;
   try {
     deleteHardware.run(cutoff);
+    deleteMeter.run(cutoff);
+    deleteMedia.run(cutoff);
     deleteExports.run(cutoff);
     deleteSpeed.run(cutoff);
     deleteFrames.run(cutoff);
     expireBookmarks.run(cutoff);
+    expireReviews.run(cutoff);
     transaction(() => {
       deleteSettledRemovals.run(cutoff);
       deleteRemovalRetention.run();
@@ -692,19 +853,19 @@ function powerMetrics(sample) {
   return { wallPower: sample.wallPower, gpuPower };
 }
 
-function recordPower(stats, value, time) {
+function recordPower(stats, value, time, gap = powerGapMs) {
   if (!Number.isFinite(value)) {
     stats.last = null;
     return;
   }
   if (stats.last) {
     const elapsed = time - stats.last.time;
-    if (elapsed > 0 && elapsed <= powerGapMs) {
+    if (elapsed > 0 && elapsed <= Math.min(stats.last.gap, gap)) {
       stats.milliseconds += elapsed;
       stats.wattMilliseconds += (value + stats.last.value) / 2 * elapsed;
     }
   }
-  stats.last = { time, value };
+  stats.last = { time, value, gap };
   stats.peak = stats.peak === null ? value : Math.max(stats.peak, value);
 }
 
@@ -722,6 +883,47 @@ function powerSummary(stats) {
 }
 
 const liveEnergy = new Map();
+let combinedPower;
+let pendingCombinedPower;
+
+async function combinedExportPower(url) {
+  const ids = url.searchParams.getAll('union').sort();
+  if (ids.length !== 2 || ids[0] === ids[1] || ids.some(id => !id || id.length > 256)) return null;
+  const now = Date.now();
+  const jobs = ids.map(id => {
+    const record = getExport.get(id, now - historyMs);
+    return record ? JSON.parse(record.value) : null;
+  });
+  if (jobs.some(job => !job?.ended || job.ended <= job.started)) return null;
+  const key = JSON.stringify([ids, historyRevision]);
+  if (combinedPower?.key === key && combinedPower.expires > now) return combinedPower.body;
+  if (pendingCombinedPower) return pendingCombinedPower.key === key ? pendingCombinedPower.result : undefined;
+  const intervals = jobs.map(job => [Math.max(job.started, now - historyMs), Math.min(now, job.ended)])
+    .filter(([start, end]) => start <= end).sort(([a], [b]) => a - b);
+  const overlap = intervals.length === 2 && intervals[1][0] <= intervals[0][1];
+  if (overlap) intervals[0][1] = Math.max(intervals[0][1], intervals.pop()[1]);
+  const calculate = async () => {
+    const stats = newPowerStats();
+    const deadline = performance.now() + 8000;
+    let count = 0;
+    for (const [start, end] of intervals) {
+      stats.last = null;
+      for (const { time, watts, gap_ms } of powerHistory(start, end)) {
+        recordPower(stats, watts, time, gap_ms);
+        if (++count % 512 === 0) {
+          if (performance.now() > deadline) return undefined;
+          await yieldHistory();
+        }
+      }
+    }
+    const body = JSON.stringify({ ...powerSummary(stats), overlap });
+    combinedPower = { key, body, expires: now + 5000 };
+    return body;
+  };
+  const result = calculate().finally(() => { pendingCombinedPower = null; });
+  pendingCombinedPower = { key, result };
+  return result;
+}
 
 function currentJobReports(now) {
   const jobs = currentJobs(now);
@@ -731,9 +933,9 @@ function currentJobReports(now) {
     const end = now - job.updated <= 90_000 || job.pause?.kind === 'similar' ? now : job.updated;
     const stats = liveEnergy.get(job.id) ?? { ...newPowerStats(), scanned: -1 };
     const start = Math.max(job.started, now - historyMs, stats.scanned + 1);
-    const through = Math.min(end, hardware?.time ?? end);
+    const through = end;
     if (start <= through) {
-      for (const { time, watts } of getWallPower.iterate(start, through)) recordPower(stats, watts, time);
+      for (const { time, watts, gap_ms } of powerHistory(start, through)) recordPower(stats, watts, time, gap_ms);
       stats.scanned = through;
       liveEnergy.set(job.id, stats);
     }
@@ -751,7 +953,7 @@ function currentJobReports(now) {
       }
       pause.encodeObserved = stats.encodeObserved;
     }
-    return { ...job, energy: powerSummary(stats) };
+    return { ...job, energy: { ...powerSummary(stats), shared: jobs.some(other => other.id !== job.id && other.started < end) } };
   });
 }
 
@@ -779,8 +981,9 @@ function monitorWarnings(now, jobs) {
       if (latest && !latest.ended) warnings.push({ kind: 'unfinished', at: latest.updated, model: latest.model, phase: latest.status });
     }
   }
-  if (powerTrackingSince !== null && now - (lastPowerAt ?? powerTrackingSince) >= powerAlertMs) {
-    warnings.push({ kind: 'power', at: lastPowerAt });
+  const powerAlertAge = sensors.power?.source === '米家' ? Math.max(powerAlertMs, 2 * xiaomiPollMs) : powerAlertMs;
+  if (powerTrackingSince !== null && now - (sensors.power?.at ?? powerTrackingSince) >= powerAlertAge) {
+    warnings.push({ kind: 'power', at: sensors.power?.at ?? null });
   }
   return warnings;
 }
@@ -845,9 +1048,10 @@ async function historyResponse(url) {
     const ongoing = Boolean(active);
     report = { ...job, ongoing, status: !job.ended && !ongoing ? 'stale' : job.status };
   }
-  if (historyRequests.size >= 8) return undefined;
+  if (historyRequests.size >= 3) return undefined;
   const request = { revision, result: null };
   request.result = history(range, report, now).then(data => {
+    if (!data) return undefined;
     const body = JSON.stringify(data);
     if (revision !== historyRevision) return body;
     const entry = { id, body, expires: performance.now() + 5000 };
@@ -867,6 +1071,8 @@ async function history(range, job, now) {
   const powerEnd = job?.ongoing && now - job.updated > 90_000 && job.pause?.kind !== 'similar' ? job.updated : end;
   const averaged = job ? duration > historyDurations['1h'] : range !== '1h';
   const bucketMs = averaged ? Math.ceil(duration / 360) : Math.max(10_000, sampleMs + 5_000);
+  const deadline = performance.now() + 10_000;
+  let budgetCheck = 0;
   const points = new Map();
   const timeline = new Map();
   const timelineBucketMs = Math.max(10_000, sampleMs, Math.ceil(duration / 360));
@@ -879,16 +1085,21 @@ async function history(range, job, now) {
     key, newPowerStats(),
   ]));
   let peakGpuTemp = null;
+  const meterFrom = firstMeter.get().time ?? Infinity;
   for await (const { value } of hardwareHistory(sampleStart, end)) {
+    if (++budgetCheck % 512 === 0 && performance.now() > deadline) return null;
     const sample = JSON.parse(value);
     const time = averaged ? Math.max(start, Math.floor(sample.time / bucketMs) * bucketMs) : sample.time;
     const point = points.get(time) ?? { time, metrics: {}, sums: {}, counts: {} };
     points.set(time, point);
     const power = powerMetrics(sample);
+    if (!averaged && sample.time < meterFrom && sample.wallPower == null) point.metrics.wallPower = null;
     if (sample.time <= powerEnd) {
-      for (const [key, watts] of Object.entries(power)) recordPower(powerStats[key], watts, sample.time);
+      recordPower(powerStats.gpuPower, power.gpuPower, sample.time);
+      if (sample.time < meterFrom) recordPower(powerStats.wallPower, sample.wallPower, sample.time);
     }
-    const metrics = { cpu: sample.cpu, cpuTemp: sample.cpuTemp, memory: 100 * sample.memory.used / sample.memory.total, ...power };
+    const metrics = { cpu: sample.cpu, cpuTemp: sample.cpuTemp, memory: 100 * sample.memory.used / sample.memory.total, gpuPower: power.gpuPower,
+      wallPower: sample.time < meterFrom ? sample.wallPower : null };
     for (const gpu of sample.gpus) {
       if (job && Number.isFinite(gpu.temperature)) {
         peakGpuTemp = peakGpuTemp === null ? gpu.temperature : Math.max(peakGpuTemp, gpu.temperature);
@@ -911,13 +1122,37 @@ async function history(range, job, now) {
     }
     if (job) {
       const activity = timelinePoint(sample.time);
-      if (Number.isFinite(sample.wallPower)) activity.wallPower = Math.max(activity.wallPower ?? 0, sample.wallPower);
+      if (sample.time < meterFrom && Number.isFinite(sample.wallPower))
+        activity.wallPower = Math.max(activity.wallPower ?? 0, sample.wallPower);
       for (const gpu of sample.gpus) {
         const readings = { gpu3d: gpu.engines?.threeD, gpuEncode: gpu.encodePeak >= 0 ? gpu.encodePeak : gpu.engines?.encode, gpuTemp: gpu.temperature };
         for (const [key, value] of Object.entries(readings)) {
           if (Number.isFinite(value)) activity[key] = Math.max(activity[key] ?? value, value);
         }
       }
+    }
+  }
+  let meterRows = 0;
+  for (const { time, watts, gap_ms } of meterReadings(Math.max(sampleStart, meterFrom), end)) {
+    if (time <= powerEnd) recordPower(powerStats.wallPower, watts, time, gap_ms);
+    const key = averaged ? Math.max(start, Math.floor(time / bucketMs) * bucketMs) : time;
+    const point = points.get(key) ?? { time: key, metrics: { meterOnly: true }, sums: {}, counts: {} };
+    if (!averaged) point.metrics.wallGapMs = gap_ms;
+    points.set(key, point);
+    if (Number.isFinite(watts)) {
+      if (averaged) {
+        point.sums.wallPower = (point.sums.wallPower ?? 0) + watts;
+        point.counts.wallPower = (point.counts.wallPower ?? 0) + 1;
+      }
+      point.metrics.wallPower = averaged ? point.sums.wallPower / point.counts.wallPower : watts;
+      if (job) {
+        const activity = timelinePoint(time);
+        activity.wallPower = Math.max(activity.wallPower ?? 0, watts);
+      }
+    } else if (!averaged || point.metrics.wallPower === undefined) point.metrics.wallPower = null;
+    if (++meterRows % 512 === 0) {
+      if (performance.now() > deadline) return null;
+      await yieldHistory();
     }
   }
   const active = new Map(currentJobs(now).map(job => [job.id, job]));
@@ -931,7 +1166,7 @@ async function history(range, job, now) {
   }
   jobs.sort((a, b) => b.updated - a.updated);
   const power = Object.fromEntries(Object.entries(powerStats).map(([key, stats]) => [key, powerSummary(stats)]));
-  const result = { start, end, generatedAt: now, bucketMs, averaged, retentionDays, points: [...points.values()].map(({ time, metrics }) => ({ time, ...metrics })), jobs, power };
+  const result = { start, end, generatedAt: now, bucketMs, averaged, retentionDays, points: [...points.values()].sort((a, b) => a.time - b.time).map(({ time, metrics }) => ({ time, ...metrics })), jobs, power };
   if (job) {
     const speeds = new Map();
     for (const { time, fps } of getSpeed.iterate(job.id, sampleStart, end)) {
@@ -1016,7 +1251,8 @@ function collectorHealth(now) {
     Cpu: { ...sensors.cpu, enabled: cpuSource !== 'off', fresh: hardware?.cpuTemp != null && now - sensors.cpu?.at < 40_000 },
     Gpu: { ...sensors.gpu, enabled: nvidiaEnabled, fresh: hardware?.gpus.some(gpu => Number.isFinite(gpu.temperature))
       && now - sensors.gpu?.at < sampleMs * 2 + 5000 },
-    Power: { ...sensors.power, enabled: Boolean(systemPowerProvider()), fresh: hardware?.wallPower != null && now - lastPowerAt < powerAlertMs },
+    Power: { ...sensors.power, enabled: Boolean(systemPowerProvider()), fresh: livePower(now).watts !== null && !sensors.power?.error,
+      ...(sensors.power?.source === '米家' ? { pollSeconds: xiaomiPollMs / 1000 } : {}) },
   };
   return {
     Service: 'Topaz Monitor', Port: port, ProcessId: process.pid, Revision: revision, StartedAt: startedAt, SampleAt: hardware?.time ?? null,
@@ -1044,10 +1280,11 @@ async function dashboardRequest(req, res, url, publicAccess = false) {
   const connectSources = legacyOrigin ? "'self' " + legacyOrigin : "'self'";
   res.setHeader('Content-Security-Policy', `default-src 'self'; connect-src ${connectSources}; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
   try {
+    if (['GET', 'HEAD', 'POST'].includes(req.method) && url.pathname === '/api/exports/review') return await reviewResponse(req, res, url);
     if (['GET', 'HEAD', 'POST'].includes(req.method) && url.pathname === '/api/preview/bookmarks') return await bookmarksResponse(req, res, url);
     if (req.method === 'POST' && url.pathname === '/api/exports/visibility') return await changeExport(req, res, url);
     if (req.method === 'POST' && url.pathname === '/api/preview/route') return recordViewerRoute(req, res, url);
-    if (req.method === 'POST' && url.pathname === '/api/preview/smooth') return await respondPreview(req, url, res);
+    if (req.method === 'POST' && ['/api/preview/smooth', '/api/preview/view'].includes(url.pathname)) return await respondPreview(req, url, res);
     if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405, { Allow: 'GET, HEAD' }).end();
     let body;
     let type = 'application/json; charset=utf-8';
@@ -1062,9 +1299,9 @@ async function dashboardRequest(req, res, url, publicAccess = false) {
       const now = Date.now();
       const jobs = currentJobReports(now);
       body = JSON.stringify({ time: now, logError, lastScan, jobs, warnings: monitorWarnings(now, jobs), hardware,
-        retentionDays, sampleMs, cpuSource, nvidiaEnabled, powerSource });
+        retentionDays, sampleMs, cpuSource, nvidiaEnabled, powerSource, livePower: livePower(now) });
     } else if (url.pathname === '/api/history') {
-      body = await historyResponse(url);
+      body = url.searchParams.has('union') ? await combinedExportPower(url) : await historyResponse(url);
       if (body === undefined) return res.writeHead(503, { 'Retry-After': '1' }).end();
       if (body === null) {
         res.writeHead(404, { 'Content-Type': type }).end(req.method === 'HEAD' ? undefined : '{"error":"export_not_found"}');
@@ -1074,7 +1311,11 @@ async function dashboardRequest(req, res, url, publicAccess = false) {
       const grant = remote.grant(url.searchParams.get('job'));
       if (!grant) return res.writeHead(404).end();
       body = JSON.stringify(grant);
-    } else if (['/api/preview', '/api/preview/media', '/api/preview/frames', '/api/preview/buffer', '/api/preview/details', '/api/preview/smooth', '/api/preview/audio'].includes(url.pathname)) {
+    } else if (url.pathname === '/api/preview/details' && !viewableJob(url.searchParams.get('job'))) {
+      const id = url.searchParams.get('job');
+      if (!id || id.length > 256 || !getExport.get(id, Date.now() - historyMs)) return res.writeHead(404).end();
+      body = JSON.stringify({ state: getMedia.get(id, Date.now() - historyMs) ? 'media_changed' : 'unavailable', available: 0 });
+    } else if (['/api/preview', '/api/preview/media', '/api/preview/frames', '/api/preview/buffer', '/api/preview/details', '/api/preview/smooth', '/api/preview/audio', '/api/preview/thumbnail'].includes(url.pathname)) {
       return await respondPreview(req, url, res);
     } else if (assets.has(url.pathname)) {
       [body, type] = assets.get(url.pathname);
@@ -1113,6 +1354,7 @@ server.listen(port, '127.0.0.1', () => {
   console.log(`Topaz Monitor: http://127.0.0.1:${server.address().port}`);
   scanLogs();
   prune();
+  void pollPower();
   sampleHardware().catch(console.error);
   setInterval(scanLogs, 1000).unref();
   setInterval(prune, 60_000).unref();

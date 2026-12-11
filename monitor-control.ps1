@@ -14,6 +14,23 @@ $launcher = Join-Path $PSScriptRoot 'Topaz Monitor.exe'
 $serverScript = Join-Path $PSScriptRoot 'monitor.mjs'
 $stateDirectory = Join-Path $PSScriptRoot 'data'
 $settingsFile = Join-Path $stateDirectory 'settings.json'
+$rollbackFile = Join-Path $stateDirectory 'settings.rollback.json'
+if ($Mode -eq 'RunMonitor' -and (Test-Path -LiteralPath $rollbackFile -PathType Leaf)) {
+    $applyLock = $null
+    try {
+        $applyLock = [IO.File]::Open((Join-Path $stateDirectory 'settings.apply.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch [IO.IOException] {
+        # The desktop currently owns the apply transaction.
+    }
+    if ($applyLock) {
+        try {
+            if (Test-Path -LiteralPath $rollbackFile -PathType Leaf) {
+                if (Test-Path -LiteralPath $settingsFile) { [IO.File]::Replace($rollbackFile, $settingsFile, $null) }
+                else { [IO.File]::Move($rollbackFile, $settingsFile) }
+            }
+        } finally { $applyLock.Dispose() }
+    }
+}
 $settings = if (Test-Path -LiteralPath $settingsFile) {
     Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
 }

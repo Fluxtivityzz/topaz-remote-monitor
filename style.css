@@ -525,3 +525,31 @@ td { border-top: 1px solid var(--line); font-size: .875rem; white-space: nowrap;
 .remote-fallback-notice { margin: 0 0 16px; border: 1px solid #614b36; padding: 10px 14px; border-radius: 10px; color: #f4c998; background: #221e1d; }
 .remote-fallback-notice a { color: inherit; margin-inline-start: .4em; }
 html[data-remote-role="view"] [data-export-menu] { display: none; }
+
+.review-sheet .section-head { flex-wrap: wrap; gap: 8px; }
+.review-sheet ul { display: grid; gap: 8px; list-style: none; padding: 0; margin: 10px 0; }
+.review-item { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #101823; }
+.review-item-heading { display: flex; justify-content: space-between; gap: 8px; }
+.review-item p { margin: 7px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.review-done { color: var(--green); }
+.review-thumbnail { display: block; margin-top: 10px; width: min(320px, 100%); height: auto; border-radius: 8px; }
+.review-form:not([hidden]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0 0 8px; }
+.review-form label { display: grid; gap: 4px; color: var(--muted); font-size: .8rem; }
+.review-form input, #review-share { width: 100%; min-width: 0; min-height: 44px; padding: 7px 10px; background: #0e1520; color: inherit; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+.review-note, .review-form-actions { grid-column: 1 / -1; }
+.review-form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#review-marks:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+#review-marks button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#review-share { margin-top: 8px; }
+@media (orientation: landscape) and (max-height: 500px) {
+  #video-compare { --toolbar-extra: 0px; }
+  #video-compare .video-compare-options { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  #video-compare .video-compare-options > * { flex: none; white-space: nowrap; }
+  #video-compare .video-zoom-control { width: 210px; }
+  #video-compare .video-viewport { max-height: max(80px, calc(100dvh - 170px)); }
+  #video-compare .video-controls { position: sticky; bottom: 0; z-index: 3; }
+}
+@media (any-pointer: coarse) {
+  .video-controls input { height: 32px; touch-action: pan-y; }
+  #video-bookmark-marks { inset-block-start: 10px; }
+}

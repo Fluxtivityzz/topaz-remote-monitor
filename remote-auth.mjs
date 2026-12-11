@@ -97,7 +97,10 @@ export function remoteAuth(db, { now = Date.now, onRevoke = () => {} } = {}) {
 
   function requestPair(origin, { invite, name, x, y }) {
     const active = requirePair(origin, invite);
-    if (active.id) throw remoteError('pairing_used', 409);
+    if (active.id) {
+      if (active.publicKey.x === x && active.publicKey.y === y && active.name === name) return { id: active.id, code: active.code, expires: active.expires };
+      throw remoteError('pairing_used', 409);
+    }
     if (!coordinate.test(x ?? '') || !coordinate.test(y ?? '')) throw remoteError('invalid_key');
     const publicKey = { kty: 'EC', crv: 'P-256', x, y };
     try { createPublicKey({ key: publicKey, format: 'jwk' }); }
