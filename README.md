@@ -7,7 +7,7 @@
 <p><strong>看导出进度、查硬件负载、对比已渲染的原画。</strong><br>在 Windows 主机上采集，从电脑或手机浏览器查看 Topaz Video 任务。</p>
 
 <p>
-  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/tag/v0.4.0"><img alt="版本 v0.4.0" src="https://img.shields.io/badge/Release-v0.4.0-e9a27f?style=flat-square"></a>
+  <a href="https://github.com/Fluxtivityzz/topaz-remote-monitor/releases/tag/v0.5.0"><img alt="版本 v0.5.0" src="https://img.shields.io/badge/Release-v0.5.0-e9a27f?style=flat-square"></a>
   <img alt="Windows 10 和 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-367fc3?style=flat-square">
   <img alt="IPv6 浏览器配对" src="https://img.shields.io/badge/IPv6-Browser%20pairing-7664bc?style=flat-square">
   <img alt="Tailscale 私有访问" src="https://img.shields.io/badge/Tailscale-Private%20access-428b76?style=flat-square">
