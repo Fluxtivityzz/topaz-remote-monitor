@@ -1,6 +1,7 @@
 import { openVideoComparison } from './video-preview.js';
 import { comparisonLink, comparisonTarget } from './preview-navigation.js';
 import { localPreviewBookmarks } from './preview-bookmarks.js';
+import { powerReading, nearbySpeed } from './history-readings.js';
 
 const $ = selector => document.querySelector(selector);
 const calendarDate = new Intl.DateTimeFormat('en-US', {
@@ -581,6 +582,7 @@ let timelineHoverAt = null;
 let timelinePinned = false;
 let timelineTimer = null;
 let timelineFrame = null;
+let timelineSpeeds = [];
 
 function selectTimeline(time = timelineHoverAt ?? history.timeline.points.at(-1).time) {
   const { start, end, timeline, report } = history;
@@ -601,10 +603,12 @@ function selectTimeline(time = timelineHoverAt ?? history.timeline.points.at(-1)
   timelineUnlock.hidden = !timelinePinned || timelineTimer !== null;
   timelineVideo.hidden = report.status !== 'completed' || !report.canPreview || !(report.specs?.output?.fps > 0);
   timelineVideo.disabled = !Number.isFinite(timelineFrame) || !timelinePinned;
+  const speed = point?.fps ?? nearbySpeed(timelineSpeeds, timelineAt);
   timelineReadout.replaceChildren(metricItem(timelinePinned ? '已锁定' : '时间', sampleDate(timelineAt)),
     ...activityLanes.map(([key, label, suffix]) => metricItem(label, key === 'frame'
       ? (Number.isFinite(frame) ? frame.toLocaleString() : '—') : formatMetric(point?.[key], suffix))),
-    metricItem('速度采样', formatMetric(point?.fps, ' fps', 2)), metricItem('GPU 温度', formatMetric(point?.gpuTemp, ' °C', 1)));
+    metricItem(point?.fps == null && speed != null ? '附近速度' : '速度采样', formatMetric(speed, ' fps', 2)),
+    metricItem('GPU 温度', formatMetric(point?.gpuTemp, ' °C', 1)));
 }
 
 function drawTimeline() {
@@ -666,6 +670,7 @@ function displayTimeline() {
     timelineJob = report?.id;
   }
   timelineSection.hidden = !report || !timeline?.points.length;
+  timelineSpeeds = timeline?.points.filter(p => Number.isFinite(p.fpsTime)).map(p => ({ time: p.fpsTime, fps: p.fps })) ?? [];
   if (timelineSection.hidden) return;
   timelineReplay.hidden = !report.ended;
   timelinePlot.setAttribute('aria-valuemax', String(Math.round((end - start) / 1000)));
@@ -996,10 +1001,16 @@ function showPoint(point, pointerY = null, anchor = point?.time) {
   guide.style.top = `${top}px`;
   guide.style.height = `${bottom - top}px`;
   guide.classList.toggle('is-locked', lockedTime !== null);
-  const dots = series.filter(({ key }) => Number.isFinite(point?.[key]));
-  guide.replaceChildren(...(anchor === point?.time ? dots.map(({ key, color }) => {
+  const readings = point ? series.map(s => ({
+    ...s, source: chartData.powerRows
+      ? powerReading(chartData.powerRows[s.key], s.key, anchor, chartData.gapMs) : point,
+  })) : [];
+  const dots = readings.filter(({ key, source }) => Number.isFinite(source?.[key]));
+  guide.replaceChildren(...(anchor === point?.time ? dots.map(({ key, color, source }) => {
     const dot = el('span', 'chart-dot');
-    dot.style.top = `${position(anchor, point[key])[1] - top}px`;
+    const [dotX, dotY] = position(source.time, source[key]);
+    dot.style.left = `${dotX - x - 1}px`;
+    dot.style.top = `${dotY - top}px`;
     dot.style.backgroundColor = color;
     return dot;
   }) : []));
@@ -1009,17 +1020,19 @@ function showPoint(point, pointerY = null, anchor = point?.time) {
   tooltip.replaceChildren(el('div', 'readout-time', `${sampleDate(anchor)} · ${lockedTime === null ? kind : '已锁定'}`));
   if (!point) tooltip.append(el('p', 'detail', '该时刻附近暂无采样'));
   else if (point.time !== anchor) tooltip.append(el('p', 'detail readout-offset', `${kind} ${sampleDate(point.time)}`));
-  for (const { key, label, color } of point ? series : []) {
+  for (const { key, label, color, source } of readings) {
     const row = el('div', 'readout-row');
+    if (source && source.time !== anchor) row.title = sampleDate(source.time);
     const swatch = el('i');
     swatch.style.backgroundColor = color;
     swatch.setAttribute('aria-hidden', 'true');
     row.append(swatch, el('span', '', label),
-      el('strong', '', formatMetric(point[key], mode.unit === '%' ? '%' : ` ${mode.unit}`, 1)));
+      el('strong', '', formatMetric(source?.[key], mode.unit === '%' ? '%' : ` ${mode.unit}`, 1)));
     tooltip.append(row);
   }
   tooltip.hidden = false;
-  positionReadout(x, pointerY ?? (point ? position(anchor, point[dots[0].key])[1] : top + 16));
+  const first = dots[0];
+  positionReadout(x, pointerY ?? (first ? position(anchor, first.source[first.key])[1] : top + 16));
 }
 
 function pickNearest(time, tolerance) {
@@ -1254,7 +1267,11 @@ function draw() {
     }
   }
   const points = samples.filter(point => shown.some(({ key }) => Number.isFinite(point[key])));
-  chartData = { width, height, left, right, top, bottom, position, points, series: shown, mode, gapMs };
+  const powerRows = metric === 'power' && !history.averaged ? {
+    wallPower: samples.filter(p => Object.hasOwn(p, 'wallPower')),
+    gpuPower: samples.filter(p => !p.meterOnly),
+  } : null;
+  chartData = { width, height, left, right, top, bottom, position, points, series: shown, mode, gapMs, powerRows };
   if (lockedTime !== null) showLockedPoint();
   else if (selectedTime !== null) {
     const point = pickNearest(selectedTime, gapMs);

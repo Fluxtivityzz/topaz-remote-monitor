@@ -1175,7 +1175,7 @@ async function history(range, job, now) {
       point.sum += fps;
       point.count++;
       speeds.set(bucket, point);
-      timelinePoint(time).fps = fps;
+      Object.assign(timelinePoint(time), { fps, fpsTime: time });
     }
     const gaps = [];
     let gapCount = 0;
@@ -1235,6 +1235,7 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   [webFontPath, [webFontPath.slice(1), 'font/woff2']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/history-readings.js', ['history-readings.js', 'text/javascript; charset=utf-8']],
   ['/video-preview.js', ['video-preview.js', 'text/javascript; charset=utf-8']],
   ['/preview-navigation.js', ['preview-navigation.js', 'text/javascript; charset=utf-8']],
   ['/smooth-player.js', ['smooth-player.js', 'text/javascript; charset=utf-8']],

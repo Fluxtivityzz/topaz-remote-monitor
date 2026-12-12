@@ -45,7 +45,7 @@ $payload = $sources + @(
     'README.md','build-release.ps1','build-icon.ps1','TopazMonitor.ico','TopazMonitor.manifest','DesktopTheme.xaml','index.html','app.js','style.css','monitor.mjs','monitor-settings.mjs','configuration-history.mjs',
     'monitor-control.ps1','tailscale-private.ps1','topaz-log.mjs','video-preview.mjs','video-preview.js','mp4-live.mjs','preview-direct.mjs',
     'smooth-preview.mjs','smooth-player.js','preview-storage.mjs',
-    'preview-cache.js','preview-cache-worker.js','preview-bookmarks.js','preview-difference.js','preview-navigation.js','renew-preview-certificate.ps1','cpu-temperature.ps1','windows-gpu.ps1',
+    'preview-cache.js','preview-cache-worker.js','preview-bookmarks.js','preview-difference.js','preview-navigation.js','history-readings.js','renew-preview-certificate.ps1','cpu-temperature.ps1','windows-gpu.ps1',
     'CpuTemperatureProbe.cs','prepare-cpu-temperature.ps1','install-cpu-temperature.ps1',
     'xiaomi-plug.mjs','xiaomi-cloud.mjs','xiaomi-setup.mjs','xiaomi-cloud-LICENSE','windows-credentials.mjs','configure-xiaomi-plug.ps1',
     'remote-access.mjs','remote-auth.mjs','remote-login.html','remote-login.css','remote-client.js'
